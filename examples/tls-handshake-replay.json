@@ -1,0 +1,75 @@
+{
+  "interface": "eth0",
+  "pause": "50ms",
+  "packets": [
+    {
+      "type": "tcp",
+      "src_mac": "aa:bb:cc:dd:ee:01",
+      "dst_mac": "aa:bb:cc:dd:ee:02",
+      "ip_src": "192.168.1.10",
+      "ip_dst": "93.184.216.34",
+      "tcp_sport": 54321,
+      "tcp_dport": 443,
+      "tcp_flags": "syn",
+      "tcp_window": 65535,
+      "ip_ttl": 64,
+      "pause": "0s"
+    },
+    {
+      "type": "tcp",
+      "src_mac": "aa:bb:cc:dd:ee:02",
+      "dst_mac": "aa:bb:cc:dd:ee:01",
+      "ip_src": "93.184.216.34",
+      "ip_dst": "192.168.1.10",
+      "tcp_sport": 443,
+      "tcp_dport": 54321,
+      "tcp_flags": "syn-ack",
+      "tcp_window": 65535,
+      "tcp_ack": 54322,
+      "ip_ttl": 64,
+      "pause": "10ms"
+    },
+    {
+      "type": "tcp",
+      "src_mac": "aa:bb:cc:dd:ee:01",
+      "dst_mac": "aa:bb:cc:dd:ee:02",
+      "ip_src": "192.168.1.10",
+      "ip_dst": "93.184.216.34",
+      "tcp_sport": 54321,
+      "tcp_dport": 443,
+      "tcp_flags": "ack",
+      "tcp_ack": 1000,
+      "ip_ttl": 64,
+      "pause": "100ms"
+    },
+    {
+      "type": "tcp",
+      "src_mac": "aa:bb:cc:dd:ee:01",
+      "dst_mac": "aa:bb:cc:dd:ee:02",
+      "ip_src": "192.168.1.10",
+      "ip_dst": "93.184.216.34",
+      "tcp_sport": 54321,
+      "tcp_dport": 443,
+      "tcp_flags": "psh-ack",
+      "tcp_ack": 1000,
+      "tcp_window": 65535,
+      "tcp_payload": "474554202f20485454502f312e310d0a486f73743a206578616d706c652e636f6d0d0a0d0a",
+      "ip_ttl": 64,
+      "pause": "200ms"
+    },
+    {
+      "type": "tcp",
+      "src_mac": "aa:bb:cc:dd:ee:02",
+      "dst_mac": "aa:bb:cc:dd:ee:01",
+      "ip_src": "93.184.216.34",
+      "ip_dst": "192.168.1.10",
+      "tcp_sport": 443,
+      "tcp_dport": 54321,
+      "tcp_flags": "ack",
+      "tcp_ack": 54322,
+      "tcp_window": 65535,
+      "ip_ttl": 64,
+      "pause": "0s"
+    }
+  ]
+}

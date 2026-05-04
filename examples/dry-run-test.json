@@ -1,0 +1,23 @@
+{
+  "dry_run": true,
+  "pause": "0s",
+  "packets": [
+    {
+      "type": "arp",
+      "arp_op": "request",
+      "arp_src": "192.168.1.10",
+      "arp_dst": "192.168.1.1",
+      "arp_src_mac": "aa:bb:cc:dd:ee:01",
+      "pause": "0s"
+    },
+    {
+      "type": "tcp",
+      "ip_src": "192.168.1.10",
+      "ip_dst": "93.184.216.34",
+      "tcp_sport": 54321,
+      "tcp_dport": 80,
+      "tcp_flags": "syn",
+      "ip_ttl": 64
+    }
+  ]
+}

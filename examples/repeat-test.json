@@ -1,0 +1,32 @@
+{
+  "pause": "100ms",
+  "dry_run": true,
+  "packets": [
+    {
+      "type": "tcp",
+      "ip_src": "10.0.0.1",
+      "ip_dst": "10.0.0.2",
+      "tcp_flags": "syn",
+      "repeat": 3
+    },
+    {
+      "type": "tcp",
+      "ip_src": "10.0.0.1",
+      "ip_dst": "10.0.0.2",
+      "tcp_flags": "ack",
+      "repeat": 5
+    },
+    {
+      "type": "tcp",
+      "ip_src": "10.0.0.1",
+      "ip_dst": "10.0.0.2",
+      "tcp_flags": "fin"
+    },
+    {
+      "type": "icmp",
+      "ip_src": "10.0.0.1",
+      "ip_dst": "10.0.0.2",
+      "repeat": -1
+    }
+  ]
+}

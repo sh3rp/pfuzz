@@ -1,0 +1,1 @@
+{"interface": "lo", "vars": {"SUBNET": "192.168.1"}, "dry_run": true, "packets": [{"type": "tcp", "ip_src": "${SUBNET}.1", "ip_dst": "${SUBNET}.{1..5}", "tcp_sport": 50000, "tcp_dport": 443, "tcp_flags": "syn"}]}

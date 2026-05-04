@@ -1,0 +1,22 @@
+{
+  "interface": "eth0",
+  "packets": [
+    {
+      "type": "arp",
+      "arp_op": "request",
+      "arp_src": "192.168.1.10",
+      "arp_dst": "192.168.1.1",
+      "arp_src_mac": "aa:bb:cc:dd:ee:01",
+      "pause": "1s"
+    },
+    {
+      "type": "arp",
+      "arp_op": "reply",
+      "arp_src": "192.168.1.1",
+      "arp_dst": "192.168.1.10",
+      "arp_src_mac": "aa:bb:cc:dd:ee:ff",
+      "arp_dst_mac": "aa:bb:cc:dd:ee:01",
+      "pause": "0s"
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+{"interface": "lo", "vars": {"SERVER": "127.0.0.1", "PORT": "80"}, "dry_run": true, "packets": [{"type": "tcp", "ip_src": "127.0.0.1", "ip_dst": "${SERVER}", "tcp_sport": 12345, "tcp_dport": "${PORT}", "tcp_flags": "syn"}]}

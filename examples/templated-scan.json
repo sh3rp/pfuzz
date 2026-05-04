@@ -1,0 +1,54 @@
+{
+  "interface": "lo",
+  "pause": "50ms",
+
+  "vars": {
+    "SUBNET": "192.168.1",
+    "SERVER": "10.0.0.1",
+    "PORT": "443"
+  },
+
+  "dry_run": true,
+
+  "packets": [
+    {
+      "type": "tcp",
+      "ip_src": "${SUBNET}.1",
+      "ip_dst": "${SUBNET}.{1..5}",
+      "tcp_sport": 50000,
+      "tcp_dport": "${PORT}",
+      "tcp_flags": "syn",
+      "ip_ttl": 64
+    },
+    {
+      "type": "tcp",
+      "ip_src": "${SUBNET}.1",
+      "ip_dst": "${SUBNET}.{1..5}",
+      "tcp_sport": 50000,
+      "tcp_dport": "${PORT}",
+      "tcp_flags": "syn-ack",
+      "tcp_ack": 100,
+      "pause": "10ms"
+    },
+    {
+      "type": "tcp",
+      "ip_src": "${SUBNET}.1",
+      "ip_dst": "${SUBNET}.{1..5}",
+      "tcp_sport": 50000,
+      "tcp_dport": "${PORT}",
+      "tcp_flags": "ack",
+      "tcp_ack": 101,
+      "pause": "20ms"
+    },
+    {
+      "type": "tcp",
+      "ip_src": "${SUBNET}.1",
+      "ip_dst": "${SERVER}",
+      "tcp_sport": 50000,
+      "tcp_dport": "${PORT}",
+      "tcp_flags": "psh-ack",
+      "tcp_payload": "474554202f20485454502f312e310d0a486f73743a206578616d706c652e636f6d0d0a0d0a",
+      "pause": "100ms"
+    }
+  ]
+}
