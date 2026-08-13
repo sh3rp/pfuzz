@@ -5,7 +5,7 @@ import (
 	"net"
 	"testing"
 
-	"pfuzz/internal/packet"
+	"pfuzz/pkg/packet"
 )
 
 // Helpers to construct strOrInt / strOrUint32 values for Packet fields.

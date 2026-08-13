@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"pfuzz/internal/packet"
-	"pfuzz/internal/socket"
+	"pfuzz/pkg/packet"
+	"pfuzz/pkg/socket"
 )
 
 // Session holds the resolved interface and replays a Config's packets.

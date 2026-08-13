@@ -17,9 +17,10 @@ import (
 	"strings"
 	"time"
 
-	"pfuzz/internal/packet"
-	"pfuzz/internal/replay"
-	"pfuzz/internal/socket"
+	"pfuzz/pkg/packet"
+	"pfuzz/pkg/probe"
+	"pfuzz/pkg/replay"
+	"pfuzz/pkg/socket"
 )
 
 // ── CLI flags ──────────────────────────────────────────────────────
@@ -36,6 +37,13 @@ var (
 	ifaceName  = flag.String("iface", "", "Network interface to use (auto-detected if omitted)")
 	hexDump    = flag.Bool("dump", false, "Hex-dump the built packet and exit without sending")
 	outputHex  = flag.Bool("hex", false, "Print raw hex dump before sending (keeps going)")
+)
+
+// Probe flags — send a packet and wait for a response.
+var (
+	probeMode    = flag.Bool("probe", false, "Probe mode: send packet(s) and wait for matching response(s)")
+	probeTimeout = flag.Duration("timeout", 5*time.Second, "How long to wait for each probe response (default 5s)")
+	matchStr     = flag.String("match", "", "Response filter: comma-separated key=value pairs (src-ip, dst-ip, proto, src-port, dst-port, tcp-flags, tcp-flags-not, icmp-type, icmp-code, min-payload)")
 )
 
 // Ethernet-level flags.
@@ -188,6 +196,65 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: invalid ethertype: %s (%v)\n", *ethTypeStr, err)
 		os.Exit(1)
+	}
+
+	// ── Probe mode: send packet(s) and wait for matching response(s) ──
+	if *probeMode {
+		var frame []byte
+		switch *pktType {
+		case "tcp":
+			frame, err = buildTCPFrame(uint16(ethType))
+		case "udp":
+			frame, err = buildUDPFrame(uint16(ethType))
+		case "icmp":
+			frame, err = buildICMPFrame(uint16(ethType))
+		case "ospf":
+			frame, err = buildOSPFFrame(uint16(ethType))
+		case "arp":
+			frame, err = buildARPFrame(srcMAC, uint16(ethType))
+		case "ethernet":
+			frame, err = buildEthOnly(srcMAC, uint16(ethType))
+		default:
+			fmt.Fprintf(os.Stderr, "unknown type: %s\n", *pktType)
+			os.Exit(1)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+
+		if *hexDump || *outputHex {
+			hexDumpBytes(frame)
+		}
+
+		matcher, err := parseMatch(*matchStr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid --match: %v\n", err)
+			os.Exit(1)
+		}
+
+		p := &probe.Probe{
+			Iface:   iface,
+			Packet:  frame,
+			Matcher: matcher,
+			Timeout: *probeTimeout,
+			Count:   *count,
+		}
+
+		responses, err := p.Run()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "probe: %v\n", err)
+			os.Exit(1)
+		}
+
+		fmt.Printf("\n--- %d response(s) ---\n\n", len(responses))
+		for i, r := range responses {
+			printResponse(i+1, r)
+		}
+		if len(responses) == 0 {
+			fmt.Println("no matching responses received (timeout)")
+		}
+		return
 	}
 
 	// Step 4 – send loop.
@@ -990,4 +1057,164 @@ func hexDumpBytes(data []byte) {
 		fmt.Println("|")
 	}
 	fmt.Println("==================")
+}
+
+// ── Probe helpers ──────────────────────────────────────────────────
+
+// parseMatch parses the --match flag string into a probe.Matcher.
+// Format: comma-separated key=value pairs.
+//   src-ip=1.2.3.4        Match response source IP
+//   dst-ip=1.2.3.4        Match response destination IP
+//   proto=tcp|udp|icmp    Match IP protocol
+//   src-port=80           Match response source port
+//   dst-port=12345        Match response destination port
+//   tcp-flags=syn-ack     TCP flags that must be set
+//   tcp-flags-not=rst     TCP flags that must NOT be set
+//   icmp-type=0           Match ICMP type
+//   icmp-code=0           Match ICMP code
+//   min-payload=10        Minimum response payload length
+func parseMatch(s string) (probe.Matcher, error) {
+	var m probe.Matcher
+	m.ICMPType = 255 // sentinel: no restriction
+	m.ICMPCode = 255
+
+	if s == "" {
+		return m, nil
+	}
+
+	for _, pair := range splitCommas(s) {
+		kv := strings.SplitN(pair, "=", 2)
+		if len(kv) != 2 {
+			return m, fmt.Errorf("invalid match pair %q (expected key=value)", pair)
+		}
+		k := strings.TrimSpace(kv[0])
+		v := strings.TrimSpace(kv[1])
+
+		switch k {
+		case "src-ip":
+			ip := net.ParseIP(v).To4()
+			if ip == nil {
+				return m, fmt.Errorf("invalid src-ip: %s", v)
+			}
+			m.SrcIP = ip
+		case "dst-ip":
+			ip := net.ParseIP(v).To4()
+			if ip == nil {
+				return m, fmt.Errorf("invalid dst-ip: %s", v)
+			}
+			m.DstIP = ip
+		case "proto":
+			p, err := parseProto(v)
+			if err != nil {
+				return m, err
+			}
+			m.Proto = p
+		case "src-port":
+			n, err := strconv.ParseUint(v, 10, 16)
+			if err != nil {
+				return m, fmt.Errorf("invalid src-port: %v", err)
+			}
+			m.SrcPort = uint16(n)
+		case "dst-port":
+			n, err := strconv.ParseUint(v, 10, 16)
+			if err != nil {
+				return m, fmt.Errorf("invalid dst-port: %v", err)
+			}
+			m.DstPort = uint16(n)
+		case "tcp-flags":
+			m.TCPFlags = parseTCPFlags(v)
+		case "tcp-flags-not":
+			m.TCPFlagsNot = parseTCPFlags(v)
+		case "icmp-type":
+			n, err := strconv.ParseUint(v, 10, 8)
+			if err != nil {
+				return m, fmt.Errorf("invalid icmp-type: %v", err)
+			}
+			m.ICMPType = uint8(n)
+		case "icmp-code":
+			n, err := strconv.ParseUint(v, 10, 8)
+			if err != nil {
+				return m, fmt.Errorf("invalid icmp-code: %v", err)
+			}
+			m.ICMPCode = uint8(n)
+		case "min-payload":
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return m, fmt.Errorf("invalid min-payload: %v", err)
+			}
+			m.MinPayloadLen = n
+		default:
+			return m, fmt.Errorf("unknown match key %q", k)
+		}
+	}
+	return m, nil
+}
+
+func parseProto(s string) (uint8, error) {
+	switch strings.ToLower(s) {
+	case "tcp":
+		return packet.IPProtoTCP, nil
+	case "udp":
+		return packet.IPProtoUDP, nil
+	case "icmp":
+		return packet.IPProtoICMP, nil
+	default:
+		n, err := strconv.ParseUint(s, 10, 8)
+		if err != nil {
+			return 0, fmt.Errorf("invalid proto %q (use tcp, udp, icmp, or number)", s)
+		}
+		return uint8(n), nil
+	}
+}
+
+// printResponse formats and prints a single probe response.
+func printResponse(n int, r *probe.Response) {
+	fmt.Printf("[%d] %s → %s  proto=%d  len=%d  received=%s\n",
+		n, r.SrcIP, r.DstIP, r.Proto, len(r.Raw), r.Time.Format("15:04:05.000"))
+
+	switch r.Proto {
+	case packet.IPProtoTCP:
+		flags := formatTCPFlags(r.TCPFlags)
+		fmt.Printf("    TCP %d → %d  flags=%s\n", r.SrcPort, r.DstPort, flags)
+	case packet.IPProtoUDP:
+		fmt.Printf("    UDP %d → %d\n", r.SrcPort, r.DstPort)
+	case packet.IPProtoICMP:
+		fmt.Printf("    ICMP type=%d code=%d\n", r.ICMPType, r.ICMPCode)
+	}
+
+	hexDumpBytes(r.Raw)
+	fmt.Println()
+}
+
+// formatTCPFlags converts a TCP flags bitmask to a human-readable string like "SYN-ACK".
+func formatTCPFlags(flags uint16) string {
+	parts := []string{}
+	if flags&packet.TCPFlagFIN != 0 {
+		parts = append(parts, "FIN")
+	}
+	if flags&packet.TCPFlagSYN != 0 {
+		parts = append(parts, "SYN")
+	}
+	if flags&packet.TCPFlagRST != 0 {
+		parts = append(parts, "RST")
+	}
+	if flags&packet.TCPFlagPSH != 0 {
+		parts = append(parts, "PSH")
+	}
+	if flags&packet.TCPFlagACK != 0 {
+		parts = append(parts, "ACK")
+	}
+	if flags&packet.TCPFlagURG != 0 {
+		parts = append(parts, "URG")
+	}
+	if flags&packet.TCPFlagECE != 0 {
+		parts = append(parts, "ECE")
+	}
+	if flags&packet.TCPFlagCWR != 0 {
+		parts = append(parts, "CWR")
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, "-")
 }

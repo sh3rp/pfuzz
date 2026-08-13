@@ -5,7 +5,7 @@ import (
 	"net"
 	"testing"
 
-	"pfuzz/internal/packet"
+	"pfuzz/pkg/packet"
 )
 
 func TestBuildTCPFrameReturnsIPv4Packet(t *testing.T) {
