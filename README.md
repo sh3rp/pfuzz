@@ -1,6 +1,6 @@
 # pfuzz
 
-Raw socket packet fuzzer — craft and send packets at every layer without pcap.
+Raw socket packet fuzzer — craft, send, and probe packets at every layer without pcap.
 
 ## Build
 
@@ -205,14 +205,97 @@ sudo ./pfuzz -type ethernet --eth-dst ff:ff:ff:ff:ff:ff --eth-src 00:11:22:33:44
 sudo ./pfuzz -type tcp --ip-src 192.168.1.100 --ip-dst 10.0.0.1 --tcp-dport 80 --tcp-flags syn --count 100
 ```
 
+## Probe mode
+
+Probe mode sends a crafted packet and listens for matching responses. Use `--probe`
+to enable it, then filter responses with `--match`.
+
+### Flags
+
+| Flag          | Description                              | Default  |
+|---------------|------------------------------------------|----------|
+| `--probe`     | Send packet(s) and wait for responses    | `false`  |
+| `--timeout`   | How long to wait per probe               | `5s`     |
+| `--match`     | Comma-separated `key=value` filters      | (none)   |
+| `-count`      | Responses to collect (`-1` = infinite)   | `1`      |
+
+### Match keys
+
+All filters are **AND-ed** together — a response must satisfy every criterion.
+
+| Key              | Value                              | Description                              |
+|------------------|------------------------------------|------------------------------------------|
+| `src-ip`         | `1.2.3.4`                          | Response source IP                       |
+| `dst-ip`         | `1.2.3.4`                          | Response destination IP                  |
+| `proto`          | `tcp` \| `udp` \| `icmp` \| number | IP protocol number                       |
+| `src-port`       | `80`                               | Response source port (TCP/UDP)           |
+| `dst-port`       | `12345`                            | Response destination port (TCP/UDP)      |
+| `tcp-flags`      | `syn-ack`                          | TCP flags that **must** be set           |
+| `tcp-flags-not`  | `rst`                              | TCP flags that **must not** be set       |
+| `icmp-type`      | `0`                                | ICMP type                                |
+| `icmp-code`      | `0`                                | ICMP code                                |
+| `min-payload`    | `10`                               | Minimum response payload length (bytes)  |
+
+### Examples
+
+```bash
+# TCP SYN probe — wait for SYN-ACK from port 443
+sudo ./pfuzz --probe -type tcp --ip-dst 10.0.0.1 --tcp-dport 443 --tcp-flags syn \
+  --match "proto=tcp,tcp-flags=syn-ack,tcp-flags-not=rst,src-port=443"
+
+# ICMP ping — wait for echo reply
+sudo ./pfuzz --probe -type icmp --ip-dst 10.0.0.1 \
+  --match "icmp-type=0,src-ip=10.0.0.1"
+
+# UDP DNS probe — wait for response from port 53
+sudo ./pfuzz --probe -type udp --ip-dst 8.8.8.8 --udp-dport 53 \
+  --match "proto=udp,src-port=53"
+
+# SYN scan with timeout — collect up to 10 responses
+sudo ./pfuzz --probe -type tcp --ip-dst 10.0.0.1 --tcp-dport 80 --tcp-flags syn \
+  --timeout 3s -count 10 --match "tcp-flags=syn-ack"
+
+# Multi-probe: send 3 SYN packets, wait for any response
+sudo ./pfuzz --probe -type tcp --ip-dst 10.0.0.1 --tcp-flags syn -count 3 \
+  --timeout 5s --match "src-ip=10.0.0.1"
+```
+
+### Using as a library
+
+```go
+import "pfuzz/pkg/probe"
+
+// Build your packet (e.g. using pfuzz/pkg/packet), then:
+p := &probe.Probe{
+    Iface:   myInterface,
+    Packet:  rawPacketBytes,
+    Matcher: probe.Matcher{
+        Proto:       packet.IPProtoTCP,
+        SrcPort:     443,
+        TCPFlags:    packet.TCPFlagSYN | packet.TCPFlagACK,
+        TCPFlagsNot: packet.TCPFlagRST,
+    },
+    Timeout: 5 * time.Second,
+}
+responses, err := p.Run()
+if err != nil {
+    log.Fatal(err)
+}
+for _, r := range responses {
+    fmt.Printf("%s → %s  proto=%d  flags=0x%04x\n",
+        r.SrcIP, r.DstIP, r.Proto, r.TCPFlags)
+}
+```
+
 ## Architecture
 
 ```
 pfuzz/
-├── cmd/pfuzz/main.go     # CLI flags, packet dispatch, hex dump
-├── internal/packet/      # Ethernet, ARP, IPv4, TCP, UDP, ICMP, OSPF builders
-├── internal/replay/      # JSON replay loader and session runner
-└── internal/socket/      # AF_INET/SOCK_RAW + AF_PACKET/SOCK_RAW senders
+├── cmd/pfuzz/main.go     # CLI flags, packet dispatch, hex dump, probe
+├── pkg/packet/           # Ethernet, ARP, IPv4, TCP, UDP, ICMP, OSPF builders
+├── pkg/replay/           # JSON replay loader and session runner
+├── pkg/socket/           # AF_INET/SOCK_RAW + AF_PACKET/SOCK_RAW senders
+└── pkg/probe/            # Send-and-wait probe with response matching
 ```
 
 ### Socket strategy
