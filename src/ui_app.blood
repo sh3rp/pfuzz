@@ -1,0 +1,1282 @@
+namespace pfuzz.ui_app
+
+// Native desktop UI for pfuzz built with Blood's first-party `ui` + `ui.app` + `ui.kit`.
+// Provides full parity with CLI flags across Craft & Send, Replay, and Probe modes,
+// plus live wire hex dumps and an equivalent CLI command preview.
+
+@derive(Copy, std.Eq)
+pub enum FieldKey {
+    Iface,
+    Count,
+    Delay,
+    EthDst,
+    EthSrc,
+    EthType,
+    IpSrc,
+    IpDst,
+    IpTtl,
+    IpId,
+    IpDscp,
+    TcpSport,
+    TcpDport,
+    TcpSeq,
+    TcpAck,
+    TcpFlags,
+    TcpWindow,
+    TcpPayload,
+    UdpSport,
+    UdpDport,
+    UdpPayload,
+    IcmpType,
+    IcmpCode,
+    IcmpId,
+    IcmpSeq,
+    IcmpPayload,
+    OspfRid,
+    OspfAid,
+    OspfNet,
+    OspfHelloInt,
+    OspfDrPri,
+    OspfDeadInt,
+    OspfDr,
+    OspfFdr,
+    OspfNeighbors,
+    OspfLsa,
+    ArpSrc,
+    ArpDst,
+    ArpSrcMac,
+    ArpDstMac,
+    ReplayPath,
+    ReplayVars,
+    ProbeTimeout,
+    ProbeCount,
+    MatchSrcIp,
+    MatchDstIp,
+    MatchProto,
+    MatchSrcPort,
+    MatchDstPort,
+    MatchTcpFlags,
+    MatchTcpFlagsNot,
+    MatchIcmpType,
+    MatchIcmpCode,
+    MatchMinPayload,
+}
+
+pub enum Msg {
+    SetMode(u64),
+    SetProto(u64),
+    SetOspfType(u64),
+    SetArpOp(u64),
+    SetField(FieldKey, str),
+    ToggleIpDf,
+    ToggleTcpFlag(str),
+    ToggleReplayDryRun,
+    ToggleProbeDryRun,
+    SelectExample(str),
+    DetectIface,
+    BuildAndDump,
+    SendPacket,
+    PreviewReplay,
+    RunReplay,
+    RunProbe,
+    ClearOutput,
+}
+
+pub struct AppState {
+    // 0 = Craft & Send, 1 = Replay, 2 = Probe
+    pub mode: u64 = 0
+    // 0=tcp, 1=udp, 2=icmp, 3=ospf, 4=arp, 5=ethernet
+    pub proto_idx: u64 = 0
+    // 0=hello, 1=dbd, 2=lsr, 3=lsu, 4=lsa
+    pub ospf_idx: u64 = 0
+    // 0=request, 1=reply
+    pub arp_op_idx: u64 = 0
+
+    // Interface & common send options
+    pub iface: str = ""
+    pub detected_mac: pfuzz.packet.MacAddr = pfuzz.packet.MacAddr.zero()
+    pub detected_ip: pfuzz.packet.Ipv4Addr = pfuzz.packet.Ipv4Addr { a: 127, b: 0, c: 0, d: 1 }
+    pub count: str = "1"
+    pub delay: str = "0s"
+
+    // L2 Ethernet
+    pub eth_dst: str = ""
+    pub eth_src: str = ""
+    pub eth_type: str = ""
+
+    // IPv4
+    pub ip_src: str = ""
+    pub ip_dst: str = "10.0.0.1"
+    pub ip_ttl: str = "64"
+    pub ip_id: str = "0"
+    pub ip_dscp: str = "0"
+    pub ip_df: bool = true
+
+    // TCP
+    pub tcp_sport: str = "54321"
+    pub tcp_dport: str = "443"
+    pub tcp_seq: str = "0"
+    pub tcp_ack: str = "0"
+    pub tcp_flags: str = "syn"
+    pub tcp_window: str = "65535"
+    pub tcp_payload: str = ""
+
+    // UDP
+    pub udp_sport: str = "54321"
+    pub udp_dport: str = "53"
+    pub udp_payload: str = ""
+
+    // ICMP
+    pub icmp_type: str = "8"
+    pub icmp_code: str = "0"
+    pub icmp_id: str = "1"
+    pub icmp_seq: str = "1"
+    pub icmp_payload: str = ""
+
+    // OSPF
+    pub ospf_rid: str = ""
+    pub ospf_aid: str = "0.0.0.0"
+    pub ospf_net: str = "255.255.255.0"
+    pub ospf_hello_int: str = "10"
+    pub ospf_dr_pri: str = "1"
+    pub ospf_dead_int: str = "40"
+    pub ospf_dr: str = "0.0.0.0"
+    pub ospf_fdr: str = "0.0.0.0"
+    pub ospf_neighbors: str = ""
+    pub ospf_lsa: str = ""
+
+    // ARP
+    pub arp_src: str = "192.168.1.10"
+    pub arp_dst: str = "192.168.1.1"
+    pub arp_src_mac: str = ""
+    pub arp_dst_mac: str = "00:00:00:00:00:00"
+
+    // Replay mode
+    pub replay_path: str = "examples/templated-scan.json"
+    pub replay_vars: str = ""
+    pub replay_dry_run: bool = true
+
+    // Probe mode
+    pub probe_timeout: str = "3s"
+    pub probe_count: str = "1"
+    pub probe_dry_run: bool = false
+    pub match_src_ip: str = ""
+    pub match_dst_ip: str = ""
+    pub match_proto: str = "tcp"
+    pub match_src_port: str = "443"
+    pub match_dst_port: str = ""
+    pub match_tcp_flags: str = "syn-ack"
+    pub match_tcp_flags_not: str = "rst"
+    pub match_icmp_type: str = ""
+    pub match_icmp_code: str = ""
+    pub match_min_payload: str = ""
+
+    // Inspector output
+    pub status_ok: bool = true
+    pub status_label: str = "READY"
+    pub status_detail: str = "Configure a packet, replay scenario, or probe and click an action."
+    pub output: str = ""
+}
+
+priv fn proto_name(idx: u64) -> str {
+    match idx {
+        0 => "tcp",
+        1 => "udp",
+        2 => "icmp",
+        3 => "ospf",
+        4 => "arp",
+        _ => "ethernet",
+    }
+}
+
+priv fn ospf_type_name(idx: u64) -> str {
+    match idx {
+        0 => "hello",
+        1 => "dbd",
+        2 => "lsr",
+        3 => "lsu",
+        _ => "lsa",
+    }
+}
+
+priv fn arp_op_name(idx: u64) -> str {
+    if idx == 1 { "reply" } else { "request" }
+}
+
+priv fn parse_field_u64(raw: str, default: u64, name: str) -> u64 fails { pfuzz.packet.ParseError } {
+    if raw.trim().is_empty() {
+        return default
+    }
+    try {
+        pfuzz.packet.parse_u64_auto(raw)?
+    } catch {
+        pfuzz.packet.ParseError { message } => fail pfuzz.packet.ParseError { message: "$name: $message" }
+    }
+}
+
+pub fn build_spec_from_state(s: AppState) -> pfuzz.packet.PacketSpec fails { pfuzz.packet.ParseError } {
+    pfuzz.packet.PacketSpec {
+        kind: proto_name(s.proto_idx),
+        dst_mac: s.eth_dst.clone(),
+        src_mac: s.eth_src.clone(),
+        eth_type: s.eth_type.clone(),
+        ip_src: s.ip_src.clone(),
+        ip_dst: s.ip_dst.clone(),
+        ip_ttl: parse_field_u64(s.ip_ttl, 64, "ip-ttl")?,
+        ip_id: parse_field_u64(s.ip_id, 0, "ip-id")?,
+        ip_dscp: parse_field_u64(s.ip_dscp, 0, "ip-dscp")?,
+        ip_df: s.ip_df,
+        tcp_sport: parse_field_u64(s.tcp_sport, 0, "tcp-sport")?,
+        tcp_dport: parse_field_u64(s.tcp_dport, 80, "tcp-dport")?,
+        tcp_seq: parse_field_u64(s.tcp_seq, 0, "tcp-seq")?,
+        tcp_ack: parse_field_u64(s.tcp_ack, 0, "tcp-ack")?,
+        tcp_flags: s.tcp_flags.clone(),
+        tcp_window: parse_field_u64(s.tcp_window, 65535, "tcp-window")?,
+        tcp_payload: s.tcp_payload.clone(),
+        udp_sport: parse_field_u64(s.udp_sport, 0, "udp-sport")?,
+        udp_dport: parse_field_u64(s.udp_dport, 53, "udp-dport")?,
+        udp_payload: s.udp_payload.clone(),
+        icmp_type: parse_field_u64(s.icmp_type, 8, "icmp-type")?,
+        icmp_code: parse_field_u64(s.icmp_code, 0, "icmp-code")?,
+        icmp_id: parse_field_u64(s.icmp_id, 0, "icmp-id")?,
+        icmp_seq: parse_field_u64(s.icmp_seq, 0, "icmp-seq")?,
+        icmp_payload: s.icmp_payload.clone(),
+        ospf_type: ospf_type_name(s.ospf_idx),
+        ospf_rid: s.ospf_rid.clone(),
+        ospf_aid: if s.ospf_aid.trim().is_empty() { "0.0.0.0" } else { s.ospf_aid.clone() },
+        ospf_net: if s.ospf_net.trim().is_empty() { "0.0.0.0" } else { s.ospf_net.clone() },
+        ospf_hello_int: parse_field_u64(s.ospf_hello_int, 10, "ospf-hello-int")?,
+        ospf_dr_pri: parse_field_u64(s.ospf_dr_pri, 1, "ospf-dr-pri")?,
+        ospf_dead_int: parse_field_u64(s.ospf_dead_int, 40, "ospf-dead-int")?,
+        ospf_dr: if s.ospf_dr.trim().is_empty() { "0.0.0.0" } else { s.ospf_dr.clone() },
+        ospf_fdr: if s.ospf_fdr.trim().is_empty() { "0.0.0.0" } else { s.ospf_fdr.clone() },
+        ospf_neighbors: s.ospf_neighbors.clone(),
+        ospf_lsa: s.ospf_lsa.clone(),
+        arp_op: arp_op_name(s.arp_op_idx),
+        arp_src: s.arp_src.clone(),
+        arp_dst: s.arp_dst.clone(),
+        arp_src_mac: s.arp_src_mac.clone(),
+        arp_dst_mac: s.arp_dst_mac.clone(),
+    }
+}
+
+pub fn build_match_string(s: AppState) -> str {
+    let parts: Vec<str> = []
+    if !s.match_src_ip.trim().is_empty() { parts.push("src-ip=${s.match_src_ip.trim()}") }
+    if !s.match_dst_ip.trim().is_empty() { parts.push("dst-ip=${s.match_dst_ip.trim()}") }
+    if !s.match_proto.trim().is_empty() { parts.push("proto=${s.match_proto.trim()}") }
+    if !s.match_src_port.trim().is_empty() { parts.push("src-port=${s.match_src_port.trim()}") }
+    if !s.match_dst_port.trim().is_empty() { parts.push("dst-port=${s.match_dst_port.trim()}") }
+    if !s.match_tcp_flags.trim().is_empty() { parts.push("tcp-flags=${s.match_tcp_flags.trim()}") }
+    if !s.match_tcp_flags_not.trim().is_empty() { parts.push("tcp-flags-not=${s.match_tcp_flags_not.trim()}") }
+    if !s.match_icmp_type.trim().is_empty() { parts.push("icmp-type=${s.match_icmp_type.trim()}") }
+    if !s.match_icmp_code.trim().is_empty() { parts.push("icmp-code=${s.match_icmp_code.trim()}") }
+    if !s.match_min_payload.trim().is_empty() { parts.push("min-payload=${s.match_min_payload.trim()}") }
+    std.text.join(parts, ",")
+}
+
+pub fn equivalent_cli_command(s: AppState) -> str {
+    let parts: Vec<str> = ["pfuzz"]
+    if s.mode == 1 {
+        parts.push("--replay")
+        parts.push(s.replay_path.clone())
+        if s.replay_dry_run { parts.push("--dry-run") }
+        if !s.replay_vars.trim().is_empty() {
+            parts.push("--vars")
+            parts.push("\"${s.replay_vars.trim()}\"")
+        }
+        if !s.iface.trim().is_empty() {
+            parts.push("--iface")
+            parts.push(s.iface.trim())
+        }
+        return std.text.join(parts, " ")
+    }
+
+    if s.mode == 2 {
+        parts.push("--probe")
+        parts.push("--timeout")
+        parts.push(if s.probe_timeout.trim().is_empty() { "5s" } else { s.probe_timeout.trim() })
+        let ms = build_match_string(s)
+        if !ms.is_empty() {
+            parts.push("--match")
+            parts.push("\"$ms\"")
+        }
+        if !s.probe_count.trim().is_empty() && s.probe_count.trim() != "1" {
+            parts.push("-count")
+            parts.push(s.probe_count.trim())
+        }
+    }
+
+    let p = proto_name(s.proto_idx)
+    parts.push("-type")
+    parts.push(p.clone())
+    if !s.iface.trim().is_empty() {
+        parts.push("--iface")
+        parts.push(s.iface.trim())
+    }
+    if p == "arp" {
+        parts.push("--arp-op")
+        parts.push(arp_op_name(s.arp_op_idx))
+        if !s.arp_src.trim().is_empty() { parts.push("--arp-src"); parts.push(s.arp_src.trim()) }
+        if !s.arp_dst.trim().is_empty() { parts.push("--arp-dst"); parts.push(s.arp_dst.trim()) }
+    } else if p == "ethernet" {
+        if !s.eth_dst.trim().is_empty() { parts.push("--eth-dst"); parts.push(s.eth_dst.trim()) }
+        if !s.eth_type.trim().is_empty() { parts.push("--eth-type"); parts.push(s.eth_type.trim()) }
+    } else {
+        if !s.ip_src.trim().is_empty() { parts.push("--ip-src"); parts.push(s.ip_src.trim()) }
+        if !s.ip_dst.trim().is_empty() { parts.push("--ip-dst"); parts.push(s.ip_dst.trim()) }
+        if p == "tcp" {
+            if !s.tcp_dport.trim().is_empty() { parts.push("--tcp-dport"); parts.push(s.tcp_dport.trim()) }
+            if !s.tcp_flags.trim().is_empty() { parts.push("--tcp-flags"); parts.push(s.tcp_flags.trim()) }
+            if !s.tcp_payload.trim().is_empty() { parts.push("--tcp-payload"); parts.push(s.tcp_payload.trim()) }
+        } else if p == "udp" {
+            if !s.udp_dport.trim().is_empty() { parts.push("--udp-dport"); parts.push(s.udp_dport.trim()) }
+            if !s.udp_payload.trim().is_empty() { parts.push("--udp-payload"); parts.push(s.udp_payload.trim()) }
+        } else if p == "icmp" {
+            parts.push("--icmp-type"); parts.push(s.icmp_type.trim())
+            parts.push("--icmp-seq"); parts.push(s.icmp_seq.trim())
+        } else if p == "ospf" {
+            parts.push("--ospf-type"); parts.push(ospf_type_name(s.ospf_idx))
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn toggle_flag_in_str(current: str, flag_name: str) -> str {
+    let target = pfuzz.packet.ascii_lower(flag_name)
+    let mask = pfuzz.packet.parse_tcp_flags(current)
+    let bit = pfuzz.packet.parse_tcp_flags(target)
+    let next = mask ^ bit
+    if next == 0 {
+        ""
+    } else {
+        pfuzz.packet.ascii_lower(pfuzz.packet.format_tcp_flags(next))
+    }
+}
+
+priv fn set_state_field(mut s: AppState, key: FieldKey, move val: str) {
+    match key {
+        .Iface => { s.iface = val },
+        .Count => { s.count = val },
+        .Delay => { s.delay = val },
+        .EthDst => { s.eth_dst = val },
+        .EthSrc => { s.eth_src = val },
+        .EthType => { s.eth_type = val },
+        .IpSrc => { s.ip_src = val },
+        .IpDst => { s.ip_dst = val },
+        .IpTtl => { s.ip_ttl = val },
+        .IpId => { s.ip_id = val },
+        .IpDscp => { s.ip_dscp = val },
+        .TcpSport => { s.tcp_sport = val },
+        .TcpDport => { s.tcp_dport = val },
+        .TcpSeq => { s.tcp_seq = val },
+        .TcpAck => { s.tcp_ack = val },
+        .TcpFlags => { s.tcp_flags = val },
+        .TcpWindow => { s.tcp_window = val },
+        .TcpPayload => { s.tcp_payload = val },
+        .UdpSport => { s.udp_sport = val },
+        .UdpDport => { s.udp_dport = val },
+        .UdpPayload => { s.udp_payload = val },
+        .IcmpType => { s.icmp_type = val },
+        .IcmpCode => { s.icmp_code = val },
+        .IcmpId => { s.icmp_id = val },
+        .IcmpSeq => { s.icmp_seq = val },
+        .IcmpPayload => { s.icmp_payload = val },
+        .OspfRid => { s.ospf_rid = val },
+        .OspfAid => { s.ospf_aid = val },
+        .OspfNet => { s.ospf_net = val },
+        .OspfHelloInt => { s.ospf_hello_int = val },
+        .OspfDrPri => { s.ospf_dr_pri = val },
+        .OspfDeadInt => { s.ospf_dead_int = val },
+        .OspfDr => { s.ospf_dr = val },
+        .OspfFdr => { s.ospf_fdr = val },
+        .OspfNeighbors => { s.ospf_neighbors = val },
+        .OspfLsa => { s.ospf_lsa = val },
+        .ArpSrc => { s.arp_src = val },
+        .ArpDst => { s.arp_dst = val },
+        .ArpSrcMac => { s.arp_src_mac = val },
+        .ArpDstMac => { s.arp_dst_mac = val },
+        .ReplayPath => { s.replay_path = val },
+        .ReplayVars => { s.replay_vars = val },
+        .ProbeTimeout => { s.probe_timeout = val },
+        .ProbeCount => { s.probe_count = val },
+        .MatchSrcIp => { s.match_src_ip = val },
+        .MatchDstIp => { s.match_dst_ip = val },
+        .MatchProto => { s.match_proto = val },
+        .MatchSrcPort => { s.match_src_port = val },
+        .MatchDstPort => { s.match_dst_port = val },
+        .MatchTcpFlags => { s.match_tcp_flags = val },
+        .MatchTcpFlagsNot => { s.match_tcp_flags_not = val },
+        .MatchIcmpType => { s.match_icmp_type = val },
+        .MatchIcmpCode => { s.match_icmp_code = val },
+        .MatchMinPayload => { s.match_min_payload = val },
+    }
+}
+
+pub fn detect_interface_into(mut s: AppState) needs { pfuzz.socket.RawSock } {
+    let res = try {
+        Option.Some(pfuzz.socket.resolve_interface(s.iface)?)
+    } catch {
+        pfuzz.socket.SocketError { kind, code, message } => {
+            let err = pfuzz.socket.SocketError { kind, code, message }
+            s.status_ok = false
+            s.status_label = "IFACE ERR"
+            s.status_detail = err.describe()
+            .None
+        }
+    }
+    if res is .Some(info) {
+        s.iface = info.name.clone()
+        s.detected_mac = info.mac
+        s.detected_ip = info.ip
+        if s.ip_src.trim().is_empty() {
+            s.ip_src = info.ip.to_str()
+        }
+        if s.eth_src.trim().is_empty() && info.has_mac {
+            s.eth_src = info.mac.to_str()
+        }
+        if s.arp_src_mac.trim().is_empty() && info.has_mac {
+            s.arp_src_mac = info.mac.to_str()
+        }
+        s.status_ok = true
+        s.status_label = "IFACE"
+        s.status_detail = "${info.name}  ip=${info.ip.to_str()}  mac=${info.mac.to_str()}"
+    }
+}
+
+pub fn build_and_dump_into(mut s: AppState) needs { std.sys.Random } {
+    let spec = try {
+        build_spec_from_state(s)?
+    } catch {
+        pfuzz.packet.ParseError { message } => {
+            s.status_ok = false
+            s.status_label = "BUILD ERR"
+            s.status_detail = message
+            return
+        }
+    }
+    let frame = try {
+        pfuzz.packet.build_frame(spec, s.detected_mac, s.detected_ip)?
+    } catch {
+        pfuzz.packet.ParseError { message } => {
+            s.status_ok = false
+            s.status_label = "BUILD ERR"
+            s.status_detail = message
+            return
+        }
+    }
+
+    let p = proto_name(s.proto_idx)
+    let hdr = "Built $p packet (${frame.len()} bytes)\n"
+    let dump = pfuzz.packet.hex_dump(frame)
+    s.status_ok = true
+    s.status_label = "BUILT"
+    s.status_detail = "$p frame: ${frame.len()} bytes ready (checksums valid)"
+    s.output = "$hdr$dump"
+}
+
+priv fn run_send_action(mut s: AppState) needs { pfuzz.socket.RawSock, std.sys.Random, std.sys.Clock } {
+    let spec = try {
+        build_spec_from_state(s)?
+    } catch {
+        pfuzz.packet.ParseError { message } => {
+            s.status_ok = false
+            s.status_label = "BUILD ERR"
+            s.status_detail = message
+            return
+        }
+    }
+    let cnt = try {
+        pfuzz.packet.parse_i64_str(if s.count.trim().is_empty() { "1" } else { s.count })?
+    } catch {
+        pfuzz.packet.ParseError { message } => {
+            s.status_ok = false
+            s.status_label = "ARG ERR"
+            s.status_detail = "count: $message"
+            return
+        }
+    }
+    let delay_ms = try {
+        pfuzz.packet.parse_duration_ms(s.delay)?
+    } catch {
+        pfuzz.packet.ParseError { message } => {
+            s.status_ok = false
+            s.status_label = "ARG ERR"
+            s.status_detail = "delay: $message"
+            return
+        }
+    }
+    let send_n: u64 = if cnt <= 0 { 1 } else { cnt.to_u64() }
+    let ifinfo = try {
+        pfuzz.socket.resolve_interface(s.iface)?
+    } catch {
+        pfuzz.socket.SocketError { kind, code, message } => {
+            let err = pfuzz.socket.SocketError { kind, code, message }
+            s.status_ok = false
+            s.status_label = "IFACE ERR"
+            s.status_detail = err.describe()
+            return
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let kind = pfuzz.packet.ascii_lower(spec.kind)
+    for i in 0..send_n {
+        let frame = try {
+            pfuzz.packet.build_frame(spec, ifinfo.mac, ifinfo.ip)?
+        } catch {
+            pfuzz.packet.ParseError { message } => {
+                s.status_ok = false
+                s.status_label = "BUILD ERR"
+                s.status_detail = message
+                return
+            }
+        }
+        if kind == "arp" || kind == "ethernet" {
+            try {
+                pfuzz.socket.send_ethernet(ifinfo.name, frame)?
+            } catch {
+                pfuzz.socket.SocketError { kind, code, message } => {
+                    let err = pfuzz.socket.SocketError { kind, code, message }
+                    s.status_ok = false
+                    s.status_label = "SEND ERR"
+                    s.status_detail = err.describe()
+                    s.output = "Transmit failed on ${ifinfo.name}: ${err.describe()}\n\n${pfuzz.packet.hex_dump(frame)}"
+                    return
+                }
+            }
+        } else {
+            let dst = try {
+                pfuzz.packet.parse_ipv4(spec.ip_dst)?
+            } catch {
+                pfuzz.packet.ParseError { message } => {
+                    s.status_ok = false
+                    s.status_label = "SEND ERR"
+                    s.status_detail = message
+                    return
+                }
+            }
+            try {
+                pfuzz.socket.send_ipv4(ifinfo.name, frame, dst)?
+            } catch {
+                pfuzz.socket.SocketError { kind, code, message } => {
+                    let err = pfuzz.socket.SocketError { kind, code, message }
+                    s.status_ok = false
+                    s.status_label = "SEND ERR"
+                    s.status_detail = err.describe()
+                    s.output = "Transmit failed on ${ifinfo.name}: ${err.describe()}\n\n${pfuzz.packet.hex_dump(frame)}"
+                    return
+                }
+            }
+        }
+        out.push_str("[${i + 1}/$send_n] Sent $kind (${frame.len()} bytes) on ${ifinfo.name}\n")
+        out.push_str(pfuzz.packet.hex_dump(frame))
+        if delay_ms > 0 && i + 1 < send_n {
+            std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+        }
+    }
+    s.status_ok = true
+    s.status_label = "SENT"
+    s.status_detail = "Transmitted $send_n $kind packet(s) via ${ifinfo.name}"
+    s.output = out.to_str() ?? ""
+}
+
+pub fn run_replay_action(mut s: AppState, force_dry: bool) needs { pfuzz.socket.RawSock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } {
+    let cli_vars = pfuzz.parse_vars(s.replay_vars)
+    let dry = force_dry || s.replay_dry_run
+    let cfg = try {
+        pfuzz.replay.load_file(s.replay_path, cli_vars, dry)?
+    } catch {
+        pfuzz.replay.ReplayError { message } => {
+            s.status_ok = false
+            s.status_label = "REPLAY ERR"
+            s.status_detail = message
+            return
+        }
+    }
+
+    let want_iface = if !s.iface.trim().is_empty() { s.iface.trim() } else { cfg.interface.clone() }
+    let ifinfo = if dry {
+        try {
+            pfuzz.socket.resolve_interface(want_iface)?
+        } catch {
+            pfuzz.socket.SocketError { .. } => pfuzz.socket.InterfaceInfo {
+                name: if want_iface.is_empty() { "dry0" } else { want_iface },
+                mac: s.detected_mac,
+                ip: s.detected_ip,
+                has_mac: false,
+                has_ip: false,
+            }
+        }
+    } else {
+        try {
+            pfuzz.socket.resolve_interface(want_iface)?
+        } catch {
+            pfuzz.socket.SocketError { kind, code, message } => {
+                let err = pfuzz.socket.SocketError { kind, code, message }
+                s.status_ok = false
+                s.status_label = "IFACE ERR"
+                s.status_detail = err.describe()
+                return
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let total: u64 = 0
+    for pkt in cfg.packets {
+        if pkt.repeat > 0 { total += pkt.repeat.to_u64() }
+    }
+    let idx: u64 = 0
+    for pkt in cfg.packets {
+        let rep: i64 = 0
+        while pkt.repeat < 0 || rep < pkt.repeat {
+            idx += 1
+            let frame = try {
+                pfuzz.packet.build_frame(pkt.spec, ifinfo.mac, ifinfo.ip)?
+            } catch {
+                pfuzz.packet.ParseError { message } => {
+                    s.status_ok = false
+                    s.status_label = "REPLAY ERR"
+                    s.status_detail = "packet $idx: $message"
+                    return
+                }
+            }
+            if !dry {
+                let kind = pfuzz.packet.ascii_lower(pkt.spec.kind)
+                if kind == "arp" || kind == "ethernet" {
+                    try {
+                        pfuzz.socket.send_ethernet(ifinfo.name, frame)?
+                    } catch {
+                        pfuzz.socket.SocketError { kind, code, message } => {
+                            let err = pfuzz.socket.SocketError { kind, code, message }
+                            s.status_ok = false
+                            s.status_label = "SEND ERR"
+                            s.status_detail = err.describe()
+                            s.output = out.to_str() ?? ""
+                            return
+                        }
+                    }
+                } else {
+                    let dst = try {
+                        pfuzz.packet.parse_ipv4(pkt.spec.ip_dst)?
+                    } catch {
+                        pfuzz.packet.ParseError { message } => {
+                            s.status_ok = false
+                            s.status_label = "REPLAY ERR"
+                            s.status_detail = message
+                            return
+                        }
+                    }
+                    try {
+                        pfuzz.socket.send_ipv4(ifinfo.name, frame, dst)?
+                    } catch {
+                        pfuzz.socket.SocketError { kind, code, message } => {
+                            let err = pfuzz.socket.SocketError { kind, code, message }
+                            s.status_ok = false
+                            s.status_label = "SEND ERR"
+                            s.status_detail = err.describe()
+                            s.output = out.to_str() ?? ""
+                            return
+                        }
+                    }
+                }
+                let wait_ms = if pkt.pause_ms > 0 { pkt.pause_ms } else { cfg.pause_ms }
+                if wait_ms > 0 {
+                    std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+                }
+            }
+
+            let tag = if pkt.repeat < 0 { "repeat inf" } else if pkt.repeat > 1 { "repeat ${rep + 1}/${pkt.repeat}" } else { "once" }
+            out.push_str("[$idx/$total] ${pkt.spec.kind} ${pkt.spec.ip_src} -> ${pkt.spec.ip_dst} (${frame.len()} bytes, $tag)\n")
+            if idx <= 24 {
+                out.push_str(pfuzz.packet.hex_dump(frame))
+            }
+            if dry && pkt.repeat < 0 {
+                break
+            }
+            rep += 1
+        }
+    }
+    if idx > 24 {
+        out.push_str("... hex dump truncated after first 24 packets ($idx total)\n")
+    }
+    s.status_ok = true
+    s.status_label = if dry { "PREVIEW" } else { "REPLAYED" }
+    s.status_detail = "${s.replay_path}: $idx packet(s) (${cfg.packets.len()} expanded)"
+    s.output = out.to_str() ?? ""
+}
+
+priv fn run_probe_action(mut s: AppState) needs { pfuzz.socket.RawSock, std.sys.Random, std.sys.Clock } {
+    let spec = try {
+        build_spec_from_state(s)?
+    } catch {
+        pfuzz.packet.ParseError { message } => {
+            s.status_ok = false
+            s.status_label = "BUILD ERR"
+            s.status_detail = message
+            return
+        }
+    }
+    let ifinfo = try {
+        pfuzz.socket.resolve_interface(s.iface)?
+    } catch {
+        pfuzz.socket.SocketError { kind, code, message } => {
+            let err = pfuzz.socket.SocketError { kind, code, message }
+            s.status_ok = false
+            s.status_label = "IFACE ERR"
+            s.status_detail = err.describe()
+            return
+        }
+    }
+    let frame = try {
+        pfuzz.packet.build_frame(spec, ifinfo.mac, ifinfo.ip)?
+    } catch {
+        pfuzz.packet.ParseError { message } => {
+            s.status_ok = false
+            s.status_label = "BUILD ERR"
+            s.status_detail = message
+            return
+        }
+    }
+    let match_spec = build_match_string(s)
+    let matcher = try {
+        pfuzz.probe.parse_match(match_spec)?
+    } catch {
+        pfuzz.packet.ParseError { message } => {
+            s.status_ok = false
+            s.status_label = "MATCH ERR"
+            s.status_detail = message
+            return
+        }
+    }
+    let timeout_ms = try {
+        pfuzz.packet.parse_duration_ms(if s.probe_timeout.trim().is_empty() { "3s" } else { s.probe_timeout })?
+    } catch {
+        pfuzz.packet.ParseError { message } => {
+            s.status_ok = false
+            s.status_label = "TIMEOUT ERR"
+            s.status_detail = message
+            return
+        }
+    }
+    let cnt = try {
+        pfuzz.packet.parse_i64_str(if s.probe_count.trim().is_empty() { "1" } else { s.probe_count })?
+    } catch {
+        pfuzz.packet.ParseError { message } => {
+            s.status_ok = false
+            s.status_label = "COUNT ERR"
+            s.status_detail = message
+            return
+        }
+    }
+
+    let kind = pfuzz.packet.ascii_lower(spec.kind)
+    let p = pfuzz.probe.Probe {
+        iface: ifinfo.name.clone(),
+        packet: frame,
+        is_ethernet: kind == "arp" || kind == "ethernet",
+        matcher,
+        timeout_ms,
+        count: cnt,
+        dry_run: s.probe_dry_run,
+    }
+    let responses = try {
+        p.run()?
+    } catch {
+        pfuzz.socket.SocketError { kind, code, message } => {
+            let err = pfuzz.socket.SocketError { kind, code, message }
+            s.status_ok = false
+            s.status_label = "PROBE ERR"
+            s.status_detail = err.describe()
+            s.output = "Probe failed on ${ifinfo.name}: ${err.describe()}\n"
+            return
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("--- ${responses.len()} matching response(s) ---\n\n")
+    for i in 0..responses.len() {
+        out.push_str(pfuzz.probe.format_response(i + 1, responses[i]))
+    }
+    if responses.is_empty() {
+        out.push_str("No matching responses received before timeout (${timeout_ms}ms).\n")
+    }
+    s.status_ok = true
+    s.status_label = "PROBED"
+    s.status_detail = "${responses.len()} response(s) on ${ifinfo.name} (filter: $match_spec)"
+    s.output = out.to_str() ?? ""
+}
+
+pub fn handle_msg(
+    mut s: AppState,
+    move msg: Msg,
+    mut _cmds: ui.Cmds<Msg>,
+) needs { pfuzz.socket.RawSock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } {
+    match move msg {
+        .SetMode(m) => { s.mode = m },
+        .SetProto(p) => { s.proto_idx = p },
+        .SetOspfType(t) => { s.ospf_idx = t },
+        .SetArpOp(op) => { s.arp_op_idx = op },
+        .SetField(key, val) => { set_state_field(mut s, key, move val) },
+        .ToggleIpDf => { s.ip_df = !s.ip_df },
+        .ToggleTcpFlag(name) => { s.tcp_flags = toggle_flag_in_str(s.tcp_flags, name) },
+        .ToggleReplayDryRun => { s.replay_dry_run = !s.replay_dry_run },
+        .ToggleProbeDryRun => { s.probe_dry_run = !s.probe_dry_run },
+        .SelectExample(path) => {
+            s.replay_path = path
+            run_replay_action(mut s, true)
+        },
+        .DetectIface => { detect_interface_into(mut s) },
+        .BuildAndDump => { build_and_dump_into(mut s) },
+        .SendPacket => { run_send_action(mut s) },
+        .PreviewReplay => { run_replay_action(mut s, true) },
+        .RunReplay => { run_replay_action(mut s, false) },
+        .RunProbe => { run_probe_action(mut s) },
+        .ClearOutput => {
+            s.output = ""
+            s.status_ok = true
+            s.status_label = "CLEARED"
+            s.status_detail = "Output cleared."
+        },
+    }
+}
+
+// ── View helpers ───────────────────────────────────────────────────
+
+priv fn labeled_field(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    value: str,
+    field_key: FieldKey,
+    label_style: ui.StyleId,
+    input_style: ui.StyleId,
+) {
+    v.col("col_$key", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+        v.text("lbl_$key", title, label_style)
+        v.field(
+            key,
+            title,
+            value,
+            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: input_style },
+        ) { move next => Msg.SetField(field_key, move next) }
+    }
+}
+
+priv fn draw_flag_chip(mut v: ui.View<Msg>, current: str, name: str, label: str) {
+    let active = (pfuzz.packet.parse_tcp_flags(current) & pfuzz.packet.parse_tcp_flags(name)) != 0
+    let kind: ui.kit.ButtonKind = if active { .Primary } else { .Secondary }
+    ui.kit.button(
+        mut v,
+        "flag_$name",
+        label,
+        ui.kit.ButtonStyle { kind, size: .Sm, radius: 5.0 },
+        .Dark,
+        Msg.ToggleTcpFlag(name.clone()),
+    )
+}
+
+priv fn draw_packet_builder(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    label_style: ui.StyleId,
+    input_style: ui.StyleId,
+) {
+    ui.kit.card(mut v, "proto_card", 12.0, 8.0, 10.0, .Dark) { mut v =>
+        ui.kit.section_heading(mut v, "proto_hdr", "PROTOCOL", .Dark)
+        ui.kit.segments(
+            mut v,
+            "proto_seg",
+            ["TCP", "UDP", "ICMP", "OSPF", "ARP", "ETH"],
+            s.proto_idx,
+            468.0,
+            .Dark,
+        ) { i => Msg.SetProto(i) }
+    }
+
+    // IPv4 layer card (TCP, UDP, ICMP, OSPF)
+    if s.proto_idx <= 3 {
+        ui.kit.card(mut v, "ip_card", 12.0, 8.0, 10.0, .Dark) { mut v =>
+            ui.kit.section_heading(mut v, "ip_hdr", "IPV4 HEADER", .Dark)
+            v.row("ip_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                labeled_field(mut v, "ip_src", "Source IP", s.ip_src, .IpSrc, label_style, input_style)
+                labeled_field(mut v, "ip_dst", "Destination IP", s.ip_dst, .IpDst, label_style, input_style)
+            }
+            v.row("ip_r2", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                labeled_field(mut v, "ip_ttl", "TTL", s.ip_ttl, .IpTtl, label_style, input_style)
+                labeled_field(mut v, "ip_id", "ID (0=rand)", s.ip_id, .IpId, label_style, input_style)
+                labeled_field(mut v, "ip_dscp", "DSCP", s.ip_dscp, .IpDscp, label_style, input_style)
+            }
+            ui.kit.switch_compact(mut v, "ip_df", "Don't Fragment (DF)", s.ip_df, Msg.ToggleIpDf, .Dark)
+        }
+    }
+
+    // Protocol-specific card
+    match s.proto_idx {
+        0 => {
+            ui.kit.card(mut v, "tcp_card", 12.0, 8.0, 10.0, .Dark) { mut v =>
+                ui.kit.section_heading(mut v, "tcp_hdr", "TCP SEGMENT", .Dark)
+                v.row("tcp_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    labeled_field(mut v, "tcp_sp", "Src Port (0=rand)", s.tcp_sport, .TcpSport, label_style, input_style)
+                    labeled_field(mut v, "tcp_dp", "Dst Port", s.tcp_dport, .TcpDport, label_style, input_style)
+                    labeled_field(mut v, "tcp_win", "Window", s.tcp_window, .TcpWindow, label_style, input_style)
+                }
+                v.row("tcp_r2", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    labeled_field(mut v, "tcp_seq", "Seq (0=rand)", s.tcp_seq, .TcpSeq, label_style, input_style)
+                    labeled_field(mut v, "tcp_ack", "Ack", s.tcp_ack, .TcpAck, label_style, input_style)
+                }
+                v.text("tcp_flags_lbl", "TCP Flags (${s.tcp_flags})", label_style)
+                v.row("tcp_flag_row1", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    draw_flag_chip(mut v, s.tcp_flags, "syn", "SYN")
+                    draw_flag_chip(mut v, s.tcp_flags, "ack", "ACK")
+                    draw_flag_chip(mut v, s.tcp_flags, "fin", "FIN")
+                    draw_flag_chip(mut v, s.tcp_flags, "rst", "RST")
+                    draw_flag_chip(mut v, s.tcp_flags, "psh", "PSH")
+                    draw_flag_chip(mut v, s.tcp_flags, "urg", "URG")
+                    draw_flag_chip(mut v, s.tcp_flags, "ece", "ECE")
+                    draw_flag_chip(mut v, s.tcp_flags, "cwr", "CWR")
+                }
+                labeled_field(mut v, "tcp_pay", "Payload (hex)", s.tcp_payload, .TcpPayload, label_style, input_style)
+            }
+        },
+        1 => {
+            ui.kit.card(mut v, "udp_card", 12.0, 8.0, 10.0, .Dark) { mut v =>
+                ui.kit.section_heading(mut v, "udp_hdr", "UDP DATAGRAM", .Dark)
+                v.row("udp_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    labeled_field(mut v, "udp_sp", "Src Port (0=rand)", s.udp_sport, .UdpSport, label_style, input_style)
+                    labeled_field(mut v, "udp_dp", "Dst Port", s.udp_dport, .UdpDport, label_style, input_style)
+                }
+                labeled_field(mut v, "udp_pay", "Payload (hex)", s.udp_payload, .UdpPayload, label_style, input_style)
+            }
+        },
+        2 => {
+            ui.kit.card(mut v, "icmp_card", 12.0, 8.0, 10.0, .Dark) { mut v =>
+                ui.kit.section_heading(mut v, "icmp_hdr", "ICMP MESSAGE", .Dark)
+                v.row("icmp_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    labeled_field(mut v, "icmp_t", "Type (8=Echo)", s.icmp_type, .IcmpType, label_style, input_style)
+                    labeled_field(mut v, "icmp_c", "Code", s.icmp_code, .IcmpCode, label_style, input_style)
+                    labeled_field(mut v, "icmp_i", "ID", s.icmp_id, .IcmpId, label_style, input_style)
+                    labeled_field(mut v, "icmp_s", "Seq", s.icmp_seq, .IcmpSeq, label_style, input_style)
+                }
+                labeled_field(mut v, "icmp_pay", "Payload (hex)", s.icmp_payload, .IcmpPayload, label_style, input_style)
+            }
+        },
+        3 => {
+            ui.kit.card(mut v, "ospf_card", 12.0, 8.0, 10.0, .Dark) { mut v =>
+                ui.kit.section_heading(mut v, "ospf_hdr", "OSPFV2 PACKET", .Dark)
+                ui.kit.segments(
+                    mut v,
+                    "ospf_seg",
+                    ["Hello", "DBD", "LSR", "LSU", "LSAck"],
+                    s.ospf_idx,
+                    468.0,
+                    .Dark,
+                ) { i => Msg.SetOspfType(i) }
+                v.row("ospf_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    labeled_field(mut v, "ospf_rid", "Router ID", s.ospf_rid, .OspfRid, label_style, input_style)
+                    labeled_field(mut v, "ospf_aid", "Area ID", s.ospf_aid, .OspfAid, label_style, input_style)
+                    labeled_field(mut v, "ospf_net", "Netmask", s.ospf_net, .OspfNet, label_style, input_style)
+                }
+                if s.ospf_idx == 0 {
+                    v.row("ospf_r2", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        labeled_field(mut v, "ospf_hi", "Hello Int", s.ospf_hello_int, .OspfHelloInt, label_style, input_style)
+                        labeled_field(mut v, "ospf_dp", "DR Pri", s.ospf_dr_pri, .OspfDrPri, label_style, input_style)
+                        labeled_field(mut v, "ospf_di", "Dead Int", s.ospf_dead_int, .OspfDeadInt, label_style, input_style)
+                    }
+                    v.row("ospf_r3", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        labeled_field(mut v, "ospf_dr", "DR IP", s.ospf_dr, .OspfDr, label_style, input_style)
+                        labeled_field(mut v, "ospf_fdr", "BDR/FDR IP", s.ospf_fdr, .OspfFdr, label_style, input_style)
+                    }
+                    labeled_field(mut v, "ospf_nbr", "Neighbors (comma-sep IPs)", s.ospf_neighbors, .OspfNeighbors, label_style, input_style)
+                } else if s.ospf_idx == 3 || s.ospf_idx == 4 {
+                    labeled_field(mut v, "ospf_lsa", "LSA Data (hex)", s.ospf_lsa, .OspfLsa, label_style, input_style)
+                }
+            }
+        },
+        4 => {
+            ui.kit.card(mut v, "arp_card", 12.0, 8.0, 10.0, .Dark) { mut v =>
+                ui.kit.section_heading(mut v, "arp_hdr", "ARP FRAME (ETHERTYPE 0X0806)", .Dark)
+                ui.kit.segments(mut v, "arp_op_seg", ["Request", "Reply"], s.arp_op_idx, 240.0, .Dark) { i => Msg.SetArpOp(i) }
+                v.row("arp_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    labeled_field(mut v, "arp_src", "Sender IP", s.arp_src, .ArpSrc, label_style, input_style)
+                    labeled_field(mut v, "arp_dst", "Target IP", s.arp_dst, .ArpDst, label_style, input_style)
+                }
+                v.row("arp_r2", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    labeled_field(mut v, "arp_smac", "Sender MAC", s.arp_src_mac, .ArpSrcMac, label_style, input_style)
+                    labeled_field(mut v, "arp_dmac", "Target MAC", s.arp_dst_mac, .ArpDstMac, label_style, input_style)
+                }
+                v.row("arp_r3", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    labeled_field(mut v, "arp_edst", "Eth Dst MAC", s.eth_dst, .EthDst, label_style, input_style)
+                    labeled_field(mut v, "arp_et", "EtherType (default 0x0806)", s.eth_type, .EthType, label_style, input_style)
+                }
+            }
+        },
+        _ => {
+            ui.kit.card(mut v, "eth_card", 12.0, 8.0, 10.0, .Dark) { mut v =>
+                ui.kit.section_heading(mut v, "eth_hdr", "RAW ETHERNET FRAME", .Dark)
+                labeled_field(mut v, "eth_dst", "Destination MAC (empty=broadcast)", s.eth_dst, .EthDst, label_style, input_style)
+                labeled_field(mut v, "eth_src", "Source MAC", s.eth_src, .EthSrc, label_style, input_style)
+                labeled_field(mut v, "eth_t", "EtherType (e.g. 0x0800, 0x0806)", s.eth_type, .EthType, label_style, input_style)
+            }
+        },
+    }
+}
+
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let bg_root = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(15, 17, 23, 1.0)),
+        pad: ui.Insets.all(14.0),
+    })
+    let title_style = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(240, 244, 250, 1.0)),
+        font: ui.Font { size_pt: 17.0, face: 3u8, explicit_face: true },
+    })
+    let label_style = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(162, 174, 194, 1.0)),
+        font: ui.Font { size_pt: 11.5 },
+    })
+    let input_style = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(24, 28, 38, 1.0)),
+        border: .Some(ui.Color.srgb(55, 65, 85, 1.0)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+        color: .Some(ui.Color.srgb(236, 240, 248, 1.0)),
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 12.0, explicit_face: true },
+    })
+    let console_box_style = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(10, 12, 17, 1.0)),
+        border: .Some(ui.Color.srgb(42, 50, 66, 1.0)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let mono_style = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(198, 224, 255, 1.0)),
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 12.0, explicit_face: true },
+    })
+    let cmd_style = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(142, 224, 178, 1.0)),
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 11.5, explicit_face: true },
+    })
+    let status_text_style = v.style(ui.Style {
+        color: .Some(if s.status_ok {
+            ui.Color.srgb(214, 226, 242, 1.0)
+        } else {
+            ui.Color.srgb(255, 166, 166, 1.0)
+        }),
+        font: ui.Font { size_pt: 12.5 },
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: bg_root }) { mut v =>
+        // ── Top bar ────────────────────────────────────────────────
+        v.row("topbar", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("brand", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("app_title", "pfuzz", title_style)
+                ui.kit.badge(mut v, "badge_lang", "Blood", .Accent, .Dark)
+                let iface_lbl = if s.iface.trim().is_empty() { "iface: auto" } else { "iface: ${s.iface}" }
+                ui.kit.badge(mut v, "badge_iface", iface_lbl, .Neutral, .Dark)
+            }
+            ui.kit.segments(
+                mut v,
+                "mode_seg",
+                ["Craft & Send", "Replay JSON", "Probe"],
+                s.mode,
+                340.0,
+                .Dark,
+            ) { i => Msg.SetMode(i) }
+            v.row("top_btns", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                ui.kit.button(
+                    mut v,
+                    "btn_detect",
+                    "Detect Iface",
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                    .Dark,
+                    Msg.DetectIface,
+                )
+                ui.kit.button(
+                    mut v,
+                    "btn_clear",
+                    "Clear",
+                    ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                    .Dark,
+                    Msg.ClearOutput,
+                )
+            }
+        }
+
+        ui.kit.divider_h(mut v, "top_div", .Dark)
+
+        // ── Main split workspace ───────────────────────────────────
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+            // Left column: Controls (scrollable)
+            v.scroll("left_scroll", ui.Box { w: .Fixed { pt: 520.0 }, h: .Fill, gap: 10.0 }) { mut v =>
+                // Shared interface card
+                ui.kit.card(mut v, "iface_card", 12.0, 8.0, 10.0, .Dark) { mut v =>
+                    ui.kit.section_heading(mut v, "iface_hdr", "INTERFACE & TIMING", .Dark)
+                    v.row("iface_row", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        labeled_field(mut v, "f_iface", "Interface", s.iface, .Iface, label_style, input_style)
+                        if s.mode == 0 {
+                            labeled_field(mut v, "f_count", "Count", s.count, .Count, label_style, input_style)
+                            labeled_field(mut v, "f_delay", "Delay", s.delay, .Delay, label_style, input_style)
+                        }
+                    }
+                }
+
+                if s.mode == 0 {
+                    // Craft & Send mode
+                    draw_packet_builder(s, mut v, label_style, input_style)
+                    v.row("craft_actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        ui.kit.button(
+                            mut v,
+                            "btn_dump",
+                            "Build & Dump Hex",
+                            ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true },
+                            .Dark,
+                            Msg.BuildAndDump,
+                        )
+                        ui.kit.button(
+                            mut v,
+                            "btn_send",
+                            "Send Packet(s)",
+                            ui.kit.ButtonStyle { kind: .Danger, size: .Md, fill: true },
+                            .Dark,
+                            Msg.SendPacket,
+                        )
+                    }
+                } else if s.mode == 1 {
+                    // Replay mode
+                    ui.kit.card(mut v, "replay_card", 12.0, 8.0, 10.0, .Dark) { mut v =>
+                        ui.kit.section_heading(mut v, "replay_hdr", "JSON REPLAY SCENARIO", .Dark)
+                        labeled_field(mut v, "r_path", "Config File Path", s.replay_path, .ReplayPath, label_style, input_style)
+                        labeled_field(mut v, "r_vars", "Template Overrides (--vars K=V,K2=V2)", s.replay_vars, .ReplayVars, label_style, input_style)
+                        ui.kit.switch_compact(mut v, "r_dry", "Dry Run (preview hex without transmitting)", s.replay_dry_run, Msg.ToggleReplayDryRun, .Dark)
+                    }
+                    ui.kit.card(mut v, "presets_card", 12.0, 8.0, 10.0, .Dark) { mut v =>
+                        ui.kit.section_heading(mut v, "presets_hdr", "EXAMPLE PRESETS", .Dark)
+                        v.row("pre_r1", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                            ui.kit.button(mut v, "ex_scan", "Templated Scan", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.SelectExample("examples/templated-scan.json"))
+                            ui.kit.button(mut v, "ex_tls", "TLS Handshake", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.SelectExample("examples/tls-handshake-replay.json"))
+                            ui.kit.button(mut v, "ex_arp", "ARP Replay", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.SelectExample("examples/arp-replay.json"))
+                        }
+                        v.row("pre_r2", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                            ui.kit.button(mut v, "ex_min", "Minimal Range", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.SelectExample("examples/minimal-range.json"))
+                            ui.kit.button(mut v, "ex_pause", "DNS Pause", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.SelectExample("examples/pause-test.json"))
+                            ui.kit.button(mut v, "ex_rep", "Repeat Test", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.SelectExample("examples/repeat-test.json"))
+                        }
+                    }
+                    v.row("replay_actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        ui.kit.button(
+                            mut v,
+                            "btn_rpreview",
+                            "Expand & Preview",
+                            ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true },
+                            .Dark,
+                            Msg.PreviewReplay,
+                        )
+                        ui.kit.button(
+                            mut v,
+                            "btn_rrun",
+                            "Run Replay",
+                            ui.kit.ButtonStyle { kind: .Danger, size: .Md, fill: true },
+                            .Dark,
+                            Msg.RunReplay,
+                        )
+                    }
+                } else {
+                    // Probe mode
+                    draw_packet_builder(s, mut v, label_style, input_style)
+                    ui.kit.card(mut v, "probe_card", 12.0, 8.0, 10.0, .Dark) { mut v =>
+                        ui.kit.section_heading(mut v, "probe_hdr", "RESPONSE MATCHER (--MATCH)", .Dark)
+                        v.row("pr_r0", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            labeled_field(mut v, "pr_to", "Timeout", s.probe_timeout, .ProbeTimeout, label_style, input_style)
+                            labeled_field(mut v, "pr_cnt", "Count (-1=all)", s.probe_count, .ProbeCount, label_style, input_style)
+                        }
+                        ui.kit.switch_compact(mut v, "pr_dry", "Dry Run (listen only, skip send)", s.probe_dry_run, Msg.ToggleProbeDryRun, .Dark)
+                        v.row("pr_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            labeled_field(mut v, "m_sip", "src-ip", s.match_src_ip, .MatchSrcIp, label_style, input_style)
+                            labeled_field(mut v, "m_dip", "dst-ip", s.match_dst_ip, .MatchDstIp, label_style, input_style)
+                            labeled_field(mut v, "m_pro", "proto", s.match_proto, .MatchProto, label_style, input_style)
+                        }
+                        v.row("pr_r2", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            labeled_field(mut v, "m_sp", "src-port", s.match_src_port, .MatchSrcPort, label_style, input_style)
+                            labeled_field(mut v, "m_dp", "dst-port", s.match_dst_port, .MatchDstPort, label_style, input_style)
+                            labeled_field(mut v, "m_minp", "min-payload", s.match_min_payload, .MatchMinPayload, label_style, input_style)
+                        }
+                        v.row("pr_r3", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            labeled_field(mut v, "m_tf", "tcp-flags", s.match_tcp_flags, .MatchTcpFlags, label_style, input_style)
+                            labeled_field(mut v, "m_tfn", "tcp-flags-not", s.match_tcp_flags_not, .MatchTcpFlagsNot, label_style, input_style)
+                        }
+                        v.row("pr_r4", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            labeled_field(mut v, "m_it", "icmp-type", s.match_icmp_type, .MatchIcmpType, label_style, input_style)
+                            labeled_field(mut v, "m_ic", "icmp-code", s.match_icmp_code, .MatchIcmpCode, label_style, input_style)
+                        }
+                    }
+                    v.row("probe_actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        ui.kit.button(
+                            mut v,
+                            "btn_pdump",
+                            "Preview Packet",
+                            ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true },
+                            .Dark,
+                            Msg.BuildAndDump,
+                        )
+                        ui.kit.button(
+                            mut v,
+                            "btn_prun",
+                            "Send & Probe",
+                            ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true },
+                            .Dark,
+                            Msg.RunProbe,
+                        )
+                    }
+                }
+            }
+
+            // Right column: Live Inspector, Hex Dump & CLI Preview
+            v.col("right_col", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                ui.kit.card(mut v, "status_card", 12.0, 6.0, 10.0, .Dark) { mut v =>
+                    v.row("status_row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                        let tone: ui.kit.BadgeTone = if s.status_ok { .Ok } else { .Danger }
+                        ui.kit.badge(mut v, "status_badge", s.status_label, tone, .Dark)
+                        v.text("status_detail", s.status_detail, status_text_style)
+                    }
+                }
+
+                v.scroll("console_scroll", ui.Box { w: .Fill, h: .Fill, style: console_box_style }) { mut v =>
+                    let body_text = if s.output.is_empty() {
+                        "Click 'Build & Dump Hex' or pick a Replay preset to inspect wire bytes here."
+                    } else {
+                        s.output.clone()
+                    }
+                    v.text("console_out", body_text, mono_style)
+                }
+
+                ui.kit.card(mut v, "cli_card", 10.0, 4.0, 8.0, .Dark) { mut v =>
+                    ui.kit.section_heading(mut v, "cli_hdr", "EQUIVALENT CLI COMMAND", .Dark)
+                    v.text("cli_cmd", equivalent_cli_command(s), cmd_style)
+                }
+            }
+        }
+    }
+}
+
+pub fn initial_state() -> AppState needs { pfuzz.socket.RawSock, std.sys.Random } {
+    let s = AppState {}
+    detect_interface_into(mut s)
+    build_and_dump_into(mut s)
+    s
+}
+
+pub fn launch() -> u8 needs { ui.WindowHost, pfuzz.socket.RawSock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } {
+    let state = initial_state()
+    ui.app.run(
+        "pfuzz — Packet Fuzzer & Prober",
+        1220.0,
+        780.0,
+        move state,
+        { s, mut v => draw_app(s, mut v) },
+        { mut s, move msg, mut cmds => handle_msg(mut s, move msg, mut cmds) },
+    )
+}

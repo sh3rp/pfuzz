@@ -1,0 +1,425 @@
+namespace pfuzz
+
+// pfuzz — raw socket packet fuzzer, JSON replay engine, and send-and-wait prober.
+
+pub struct CliOptions {
+    pub help: bool = false
+    pub ui_mode: bool = false
+    pub replay_file: str = ""
+    pub dry_run: bool = false
+    pub vars_raw: str = ""
+    pub iface: str = ""
+    pub dump_only: bool = false
+    pub output_hex: bool = false
+    pub count: i64 = 1
+    pub delay_ms: u64 = 0
+
+    pub probe_mode: bool = false
+    pub probe_timeout_ms: u64 = 5000
+    pub match_str: str = ""
+
+    pub spec: pfuzz.packet.PacketSpec = pfuzz.packet.PacketSpec {}
+}
+
+pub fn parse_vars(raw: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    if raw.trim().is_empty() {
+        return m
+    }
+    for pair in raw.split(",") {
+        let p = pair.trim()
+        if p.is_empty() {
+            continue
+        }
+        let eq = try {
+            Option.Some(p.find("=")?)
+        } catch {
+            NotFound => .None
+        }
+        if eq is .Some(idx) {
+            let k = p[0..idx].trim()
+            let v = p[idx + 1..p.len()].trim()
+            if !k.is_empty() {
+                m.insert(move k, move v)
+            }
+        }
+    }
+    m
+}
+
+priv fn strip_flag_dashes(arg: str) -> str {
+    if arg.starts_with("--") {
+        arg[2..arg.len()].clone()
+    } else if arg.starts_with("-") {
+        arg[1..arg.len()].clone()
+    } else {
+        arg.clone()
+    }
+}
+
+priv fn is_bool_flag(name: str) -> bool {
+    match name {
+        "h" | "help" | "ui" | "dry-run" | "dump" | "hex" | "probe" | "ip-df" => true,
+        _ => false,
+    }
+}
+
+priv fn parse_bool_str(v: str, flag: str) -> bool fails { pfuzz.packet.ParseError } {
+    match pfuzz.packet.ascii_lower(v.trim()) {
+        "true" | "1" | "yes" | "" => true,
+        "false" | "0" | "no" => false,
+        _ => fail pfuzz.packet.ParseError { message: "invalid boolean for --$flag: $v" },
+    }
+}
+
+pub fn parse_cli(args: [str]) -> CliOptions fails { pfuzz.packet.ParseError } {
+    let opts = CliOptions {}
+    if args.is_empty() {
+        opts.help = true
+        return opts
+    }
+    let i: u64 = 0
+    let n = args.len()
+
+    while i < n {
+        let arg = args[i]
+        if !arg.starts_with("-") || arg == "-" {
+            fail pfuzz.packet.ParseError { message: "unexpected positional argument: $arg" }
+        }
+        let stripped = strip_flag_dashes(arg)
+        let eq = try {
+            Option.Some(stripped.find("=")?)
+        } catch {
+            NotFound => .None
+        }
+
+        let name = if eq is .Some(pos) { stripped[0..pos].clone() } else { stripped.clone() }
+        let inline_val: Option<str> = if eq is .Some(pos) {
+            .Some(stripped[pos + 1..stripped.len()].clone())
+        } else {
+            .None
+        }
+
+        if is_bool_flag(name) {
+            let val = if inline_val is .Some(v) {
+                parse_bool_str(v, name)?
+            } else {
+                true
+            }
+            match name {
+                "h" | "help" => { opts.help = val },
+                "ui" => { opts.ui_mode = val },
+                "dry-run" => { opts.dry_run = val },
+                "dump" => { opts.dump_only = val },
+                "hex" => { opts.output_hex = val },
+                "probe" => { opts.probe_mode = val },
+                "ip-df" => { opts.spec.ip_df = val },
+                _ => {},
+            }
+            i += 1
+            continue
+        }
+
+        let val = if inline_val is .Some(v) {
+            v
+        } else {
+            if i + 1 >= n {
+                fail pfuzz.packet.ParseError { message: "flag --$name requires a value" }
+            }
+            i += 1
+            args[i].clone()
+        }
+
+        match name {
+            "replay" => { opts.replay_file = val },
+            "vars" => { opts.vars_raw = val },
+            "type" => { opts.spec.kind = val },
+            "count" => { opts.count = pfuzz.packet.parse_i64_str(val)? },
+            "delay" => { opts.delay_ms = pfuzz.packet.parse_duration_ms(val)? },
+            "iface" => { opts.iface = val },
+            "timeout" => { opts.probe_timeout_ms = pfuzz.packet.parse_duration_ms(val)? },
+            "match" => { opts.match_str = val },
+
+            "eth-dst" => { opts.spec.dst_mac = val },
+            "eth-src" => { opts.spec.src_mac = val },
+            "eth-type" => { opts.spec.eth_type = val },
+
+            "arp-op" => { opts.spec.arp_op = val },
+            "arp-src" => { opts.spec.arp_src = val },
+            "arp-dst" => { opts.spec.arp_dst = val },
+            "arp-src-mac" => { opts.spec.arp_src_mac = val },
+            "arp-dst-mac" => { opts.spec.arp_dst_mac = val },
+
+            "ip-src" => { opts.spec.ip_src = val },
+            "ip-dst" => { opts.spec.ip_dst = val },
+            "ip-proto" => {},
+            "ip-ttl" => { opts.spec.ip_ttl = pfuzz.packet.parse_u64_auto(val)? },
+            "ip-id" => { opts.spec.ip_id = pfuzz.packet.parse_u64_auto(val)? },
+            "ip-dscp" => { opts.spec.ip_dscp = pfuzz.packet.parse_u64_auto(val)? },
+
+            "tcp-sport" => { opts.spec.tcp_sport = pfuzz.packet.parse_u64_auto(val)? },
+            "tcp-dport" => { opts.spec.tcp_dport = pfuzz.packet.parse_u64_auto(val)? },
+            "tcp-seq" => { opts.spec.tcp_seq = pfuzz.packet.parse_u64_auto(val)? },
+            "tcp-ack" => { opts.spec.tcp_ack = pfuzz.packet.parse_u64_auto(val)? },
+            "tcp-flags" => { opts.spec.tcp_flags = val },
+            "tcp-window" => { opts.spec.tcp_window = pfuzz.packet.parse_u64_auto(val)? },
+            "tcp-payload" => { opts.spec.tcp_payload = val },
+
+            "udp-sport" => { opts.spec.udp_sport = pfuzz.packet.parse_u64_auto(val)? },
+            "udp-dport" => { opts.spec.udp_dport = pfuzz.packet.parse_u64_auto(val)? },
+            "udp-payload" => { opts.spec.udp_payload = val },
+
+            "icmp-type" => { opts.spec.icmp_type = pfuzz.packet.parse_u64_auto(val)? },
+            "icmp-code" => { opts.spec.icmp_code = pfuzz.packet.parse_u64_auto(val)? },
+            "icmp-id" => { opts.spec.icmp_id = pfuzz.packet.parse_u64_auto(val)? },
+            "icmp-seq" => { opts.spec.icmp_seq = pfuzz.packet.parse_u64_auto(val)? },
+            "icmp-payload" => { opts.spec.icmp_payload = val },
+
+            "ospf-type" => { opts.spec.ospf_type = val },
+            "ospf-rid" => { opts.spec.ospf_rid = val },
+            "ospf-aid" => { opts.spec.ospf_aid = val },
+            "ospf-net" => { opts.spec.ospf_net = val },
+            "ospf-hello-int" => { opts.spec.ospf_hello_int = pfuzz.packet.parse_u64_auto(val)? },
+            "ospf-dr-pri" => { opts.spec.ospf_dr_pri = pfuzz.packet.parse_u64_auto(val)? },
+            "ospf-dead-int" => { opts.spec.ospf_dead_int = pfuzz.packet.parse_u64_auto(val)? },
+            "ospf-dr" => { opts.spec.ospf_dr = val },
+            "ospf-fdr" => { opts.spec.ospf_fdr = val },
+            "ospf-neighbors" => { opts.spec.ospf_neighbors = val },
+            "ospf-lsa" => { opts.spec.ospf_lsa = val },
+
+            _ => fail pfuzz.packet.ParseError { message: "unknown flag: --$name" },
+        }
+        i += 1
+    }
+
+    opts
+}
+
+priv fn usage_text() -> str {
+    "pfuzz (Blood) - raw socket packet fuzzer, JSON replayer, and network prober\n\nUsage:\n  pfuzz --ui\n  pfuzz --dump -type <tcp|udp|icmp|ospf|arp|ethernet> [flags]\n  pfuzz --replay <config.json> [--dry-run] [--vars K=V,K2=V2]\n  pfuzz --probe -type <proto> --ip-dst <ip> [--match <filters>] [--timeout 5s]\n\nKey flags:\n  -ui            Launch native desktop GUI (Craft, Replay, Probe)\n  -type          Packet type: tcp, udp, icmp, ospf, arp, ethernet (default: tcp)\n  -iface         Network interface (auto-detected if omitted)\n  -dump          Hex-dump built packet and exit without sending\n  -hex           Print raw hex dump before sending\n  -count         Packets/responses count (0 = infinite for send; -1 = infinite for probe)\n  -delay         Delay between sends (e.g. 50ms, 1s)\n  -replay        JSON replay config path\n  -dry-run       Print replay packets without transmitting\n  -vars          Comma-separated KEY=VAL template overrides\n  -probe         Send packet and wait for matching responses\n  -timeout       Probe wait duration (default: 5s)\n  -match         Filter: src-ip,dst-ip,proto,src-port,dst-port,tcp-flags,tcp-flags-not,icmp-type,icmp-code,min-payload\n"
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: stdout write failed")
+    }
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { ui.WindowHost, pfuzz.socket.RawSock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let opts = try {
+        parse_cli(args)?
+    } catch {
+        pfuzz.packet.ParseError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            return 1
+        }
+    }
+
+    if opts.help {
+        write_stdout(usage_text())
+        return 0
+    }
+
+    if opts.ui_mode {
+        return pfuzz.ui_app.launch()
+    }
+
+    // ── Replay mode ────────────────────────────────────────────────
+    if !opts.replay_file.is_empty() {
+        let cli_vars = parse_vars(opts.vars_raw)
+        let cfg = try {
+            pfuzz.replay.load_file(opts.replay_file, cli_vars, opts.dry_run)?
+        } catch {
+            pfuzz.replay.ReplayError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                return 1
+            }
+        }
+
+        let want_iface = if !opts.iface.is_empty() { opts.iface } else { cfg.interface }
+        let ifinfo = if cfg.dry_run {
+            try {
+                pfuzz.socket.resolve_interface(want_iface)?
+            } catch {
+                pfuzz.socket.SocketError { .. } => pfuzz.socket.InterfaceInfo {
+                    name: if want_iface.is_empty() { "dry0" } else { want_iface },
+                    mac: pfuzz.packet.MacAddr.zero(),
+                    ip: pfuzz.packet.Ipv4Addr { a: 127, b: 0, c: 0, d: 1 },
+                    has_mac: false,
+                    has_ip: false,
+                }
+            }
+        } else {
+            try {
+                pfuzz.socket.resolve_interface(want_iface)?
+            } catch {
+                pfuzz.socket.SocketError { kind, code, message } => {
+                    let err = pfuzz.socket.SocketError { kind, code, message }
+                    std.sys.Stdio.eprintln("error: ${err.describe()}")
+                    return 1
+                }
+            }
+        }
+
+        let _ = try {
+            pfuzz.replay.run_session(cfg, ifinfo.name, ifinfo.mac, ifinfo.ip)?
+        } catch {
+            pfuzz.replay.ReplayError { message } => {
+                std.sys.Stdio.eprintln("replay: $message")
+                return 1
+            }
+        }
+        return 0
+    }
+
+    // Resolve interface (allow fallback to dummy defaults in --dump mode).
+    let ifinfo = if opts.dump_only {
+        try {
+            pfuzz.socket.resolve_interface(opts.iface)?
+        } catch {
+            pfuzz.socket.SocketError { .. } => pfuzz.socket.InterfaceInfo {
+                name: if opts.iface.is_empty() { "lo0" } else { opts.iface },
+                mac: pfuzz.packet.MacAddr.zero(),
+                ip: pfuzz.packet.Ipv4Addr { a: 127, b: 0, c: 0, d: 1 },
+                has_mac: false,
+                has_ip: false,
+            }
+        }
+    } else {
+        try {
+            pfuzz.socket.resolve_interface(opts.iface)?
+        } catch {
+            pfuzz.socket.SocketError { kind, code, message } => {
+                let err = pfuzz.socket.SocketError { kind, code, message }
+                std.sys.Stdio.eprintln("error: ${err.describe()}")
+                return 1
+            }
+        }
+    }
+
+    // ── Probe mode ─────────────────────────────────────────────────
+    if opts.probe_mode {
+        let frame = try {
+            pfuzz.packet.build_frame(opts.spec, ifinfo.mac, ifinfo.ip)?
+        } catch {
+            pfuzz.packet.ParseError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                return 1
+            }
+        }
+        if opts.dump_only || opts.output_hex {
+            write_stdout(pfuzz.packet.hex_dump(frame))
+        }
+        let matcher = try {
+            pfuzz.probe.parse_match(opts.match_str)?
+        } catch {
+            pfuzz.packet.ParseError { message } => {
+                std.sys.Stdio.eprintln("invalid --match: $message")
+                return 1
+            }
+        }
+        let kind = pfuzz.packet.ascii_lower(opts.spec.kind)
+        let p = pfuzz.probe.Probe {
+            iface: ifinfo.name,
+            packet: frame,
+            is_ethernet: kind == "arp" || kind == "ethernet",
+            matcher,
+            timeout_ms: opts.probe_timeout_ms,
+            count: opts.count,
+            dry_run: opts.dry_run,
+        }
+        let responses = try {
+            p.run()?
+        } catch {
+            pfuzz.socket.SocketError { kind, code, message } => {
+                let err = pfuzz.socket.SocketError { kind, code, message }
+                std.sys.Stdio.eprintln("probe: ${err.describe()}")
+                return 1
+            }
+        }
+        write_stdout("\n--- ${responses.len()} response(s) ---\n\n")
+        for idx in 0..responses.len() {
+            write_stdout(pfuzz.probe.format_response(idx + 1, responses[idx]))
+        }
+        if responses.is_empty() {
+            write_stdout("no matching responses received (timeout)\n")
+        }
+        return 0
+    }
+
+    // ── Single / burst send loop ───────────────────────────────────
+    let remaining = opts.count
+    let kind = pfuzz.packet.ascii_lower(opts.spec.kind)
+    while true {
+        let frame = try {
+            pfuzz.packet.build_frame(opts.spec, ifinfo.mac, ifinfo.ip)?
+        } catch {
+            pfuzz.packet.ParseError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                return 1
+            }
+        }
+
+        if opts.dump_only || opts.output_hex {
+            if opts.output_hex {
+                write_stdout("iface=${ifinfo.name} mac=${ifinfo.mac.to_str()} ip=${ifinfo.ip.to_str()}\n")
+            }
+            write_stdout(pfuzz.packet.hex_dump(frame))
+        }
+        if opts.dump_only {
+            write_stdout("\n")
+            break
+        }
+
+        if kind == "arp" || kind == "ethernet" {
+            try {
+                pfuzz.socket.send_ethernet(ifinfo.name, frame)?
+            } catch {
+                pfuzz.socket.SocketError { kind, code, message } => {
+                    let err = pfuzz.socket.SocketError { kind, code, message }
+                    std.sys.Stdio.eprintln("send Ethernet: ${err.describe()}")
+                    return 1
+                }
+            }
+        } else {
+            let dst = try {
+                pfuzz.packet.parse_ipv4(opts.spec.ip_dst)?
+            } catch {
+                pfuzz.packet.ParseError { message } => {
+                    std.sys.Stdio.eprintln("error: $message")
+                    return 1
+                }
+            }
+            try {
+                pfuzz.socket.send_ipv4(ifinfo.name, frame, dst)?
+            } catch {
+                pfuzz.socket.SocketError { kind, code, message } => {
+                    let err = pfuzz.socket.SocketError { kind, code, message }
+                    std.sys.Stdio.eprintln("send IP: ${err.describe()}")
+                    return 1
+                }
+            }
+        }
+
+        if remaining > 0 {
+            remaining -= 1
+            if remaining == 0 {
+                break
+            }
+        }
+        if opts.delay_ms > 0 {
+            std.sys.Clock.sleep(std.time.millis(opts.delay_ms.to_i64()))
+        }
+    }
+
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, pfuzz.socket.RawSock, ui.WindowHost } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}

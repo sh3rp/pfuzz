@@ -1,0 +1,375 @@
+namespace pfuzz.tests
+
+// ── Packet & checksum unit tests ───────────────────────────────────
+
+test "rfc1071_checksum_known_ipv4_header" {
+    // Classic RFC 1071 IPv4 header example: checksum must verify to 0xB861
+    let hdr: Vec<u8> = [
+        0x45, 0x00, 0x00, 0x73,
+        0x00, 0x00, 0x40, 0x00,
+        0x40, 0x11, 0x00, 0x00,
+        0xC0, 0xA8, 0x00, 0x01,
+        0xC0, 0xA8, 0x00, 0xC7,
+    ]
+    let sum = pfuzz.packet.checksum(hdr)
+    assert sum == 0xB861
+
+    // Re-verifying header with checksum inserted must produce 0
+    hdr[10] = 0xB8
+    hdr[11] = 0x61
+    assert pfuzz.packet.checksum(hdr) == 0
+}
+
+test "ipv4_mac_and_hex_parsers" {
+    let ip = pfuzz.packet.parse_ipv4("192.168.1.42")?
+    assert ip.a == 192 && ip.b == 168 && ip.c == 1 && ip.d == 42
+    assert ip.to_str() == "192.168.1.42"
+
+    let mac = pfuzz.packet.parse_mac("aa:bb:cc:dd:ee:ff")?
+    assert mac.b0 == 0xAA && mac.b5 == 0xFF
+    assert mac.to_str() == "aa:bb:cc:dd:ee:ff"
+
+    let bytes = pfuzz.packet.parse_hex("48 45:4c 4c 4f")?
+    assert bytes.len() == 5
+    assert bytes[0] == 0x48 && bytes[4] == 0x4F
+
+    assert pfuzz.packet.parse_duration_ms("50ms")? == 50
+    assert pfuzz.packet.parse_duration_ms("2s")? == 2000
+    assert pfuzz.packet.parse_duration_ms("1m")? == 60000
+    assert pfuzz.packet.parse_duration_ms("0s")? == 0
+}
+
+test "tcp_frame_wire_format_and_checksum_recomputation" {
+    provide { std.sys.Random.Fixed } {
+        let spec = pfuzz.packet.PacketSpec {
+            kind: "tcp",
+            ip_src: "192.168.1.10",
+            ip_dst: "10.0.0.1",
+            ip_ttl: 64,
+            ip_id: 0x1234,
+            tcp_sport: 54321,
+            tcp_dport: 443,
+            tcp_seq: 1000,
+            tcp_ack: 0,
+            tcp_flags: "syn-ack",
+            tcp_window: 65535,
+            tcp_payload: "48454c4c4f",
+        }
+        let frame = pfuzz.packet.build_frame(spec, pfuzz.packet.MacAddr.zero(), pfuzz.packet.Ipv4Addr.zero())?
+        // 20B IP + 20B TCP + 5B payload = 45B
+        assert frame.len() == 45
+        // IPv4 header checksum validates to 0
+        assert pfuzz.packet.checksum(frame.slice(0, 20)) == 0
+        // Protocol = TCP (6), TTL = 64
+        assert frame[8] == 64 && frame[9] == 6
+        // TCP flags = SYN|ACK = 0x12
+        assert frame[33] == 0x12
+        // Payload starts at offset 40: "HELLO"
+        assert frame[40] == 0x48 && frame[44] == 0x4F
+
+        // Calling tcp_checksum twice on a populated TcpHeader must produce identical result
+        let src = pfuzz.packet.parse_ipv4("192.168.1.10")?
+        let dst = pfuzz.packet.parse_ipv4("10.0.0.1")?
+        let th = pfuzz.packet.TcpHeader { src_port: 54321, dst_port: 443, seq_num: 1000, flags: 0x12 }
+        let c1 = pfuzz.packet.tcp_checksum(src, dst, th, [0x48, 0x45])
+        th.header_checksum = c1
+        let c2 = pfuzz.packet.tcp_checksum(src, dst, th, [0x48, 0x45])
+        assert c1 == c2
+    }
+}
+
+test "udp_checksum_zero_maps_to_0xffff_per_rfc768" {
+    // Construct a UDP packet whose raw 16-bit one's complement sum is 0xFFFF (checksum -> 0x0000 -> 0xFFFF)
+    let src = pfuzz.packet.Ipv4Addr { a: 0, b: 0, c: 0, d: 0 }
+    let dst = pfuzz.packet.Ipv4Addr { a: 0, b: 0, c: 0, d: 0 }
+    // Pseudo-header: proto=17 (0x0011), length=10 (0x000A) -> sum = 0x001B
+    // UDP header: sport=0, dport=0, length=10 (0x000A), cksum=0 -> sum = 0x0025
+    // Need payload word = 0xFFFF - 0x0025 = 0xFFDA so total sum = 0xFFFF and ~sum = 0x0000
+    let uh = pfuzz.packet.UdpHeader.new(0, 0, 2)
+    let c = pfuzz.packet.udp_checksum(src, dst, uh, [0xFF, 0xDA])
+    assert c == 0xFFFF
+}
+
+test "arp_defaults_to_ethertype_0x0806" {
+    provide { std.sys.Random.Fixed } {
+        let spec = pfuzz.packet.PacketSpec {
+            kind: "arp",
+            arp_op: "request",
+            arp_src: "192.168.1.10",
+            arp_dst: "192.168.1.1",
+            arp_src_mac: "aa:bb:cc:dd:ee:01",
+        }
+        let frame = pfuzz.packet.build_frame(spec, pfuzz.packet.MacAddr.zero(), pfuzz.packet.Ipv4Addr.zero())?
+        assert frame.len() == 42
+        // Destination MAC broadcast
+        assert frame[0] == 0xFF && frame[5] == 0xFF
+        // EtherType MUST default to 0x0806 (ARP), NOT 0x0800
+        assert frame[12] == 0x08 && frame[13] == 0x06
+        // ARP operation = 1 (request)
+        assert frame[20] == 0x00 && frame[21] == 0x01
+    }
+}
+
+test "icmp_and_ospf_packet_builders" {
+    provide { std.sys.Random.Fixed } {
+        let icmp_spec = pfuzz.packet.PacketSpec {
+            kind: "icmp",
+            ip_src: "10.0.0.1",
+            ip_dst: "10.0.0.2",
+            icmp_type: 8,
+            icmp_code: 0,
+            icmp_id: 7,
+            icmp_seq: 1,
+            icmp_payload: "deadbeef",
+        }
+        let icmp_frame = pfuzz.packet.build_frame(icmp_spec, pfuzz.packet.MacAddr.zero(), pfuzz.packet.Ipv4Addr.zero())?
+        assert icmp_frame.len() == 32
+        assert icmp_frame[9] == 1
+        assert pfuzz.packet.checksum(icmp_frame.slice(0, 20)) == 0
+        assert pfuzz.packet.checksum(icmp_frame.slice(20, 32)) == 0
+
+        let ospf_spec = pfuzz.packet.PacketSpec {
+            kind: "ospf",
+            ip_src: "10.0.0.1",
+            ip_dst: "224.0.0.5",
+            ospf_type: "hello",
+            ospf_neighbors: "10.0.0.2,10.0.0.3",
+        }
+        let ospf_frame = pfuzz.packet.build_frame(ospf_spec, pfuzz.packet.MacAddr.zero(), pfuzz.packet.Ipv4Addr.zero())?
+        // 20B IP + 24B OSPF hdr + 20B hello + 8B (2 neighbors) = 72B
+        assert ospf_frame.len() == 72
+        assert ospf_frame[9] == 89
+        assert pfuzz.packet.checksum(ospf_frame.slice(0, 20)) == 0
+        assert pfuzz.packet.checksum(ospf_frame.slice(20, 72)) == 0
+    }
+}
+
+// ── Probe parser & matcher tests ───────────────────────────────────
+
+test "probe_matcher_zero_value_and_tcp_options_payload_len" {
+    // Empty matcher must report is_empty() == true and match any ICMP type (not just 0!)
+    let empty = pfuzz.probe.Matcher.empty()
+    assert empty.is_empty()
+
+    // Build Ethernet + IPv4 + TCP (with 12 bytes of TCP options => DataOffset=8 => 32B TCP hdr) + 4B payload
+    let frame = std.bytes.Bytes.new()
+    // 14B Ethernet header with EtherType 0x0800
+    for _ in 0..12 { frame.push_byte(0xAA) }
+    frame.push_u16_be(0x0800)
+    // 20B IPv4 header: proto=TCP(6), src=10.0.0.1, dst=10.0.0.2
+    let ip = pfuzz.packet.IpHeader.new(
+        pfuzz.packet.Ipv4Addr { a: 10, b: 0, c: 0, d: 1 },
+        pfuzz.packet.Ipv4Addr { a: 10, b: 0, c: 0, d: 2 },
+        pfuzz.packet.IP_PROTO_TCP,
+        36,
+    )
+    frame.push_bytes(ip.to_bytes())
+    // 20B base TCP header with DataOffset=8 (32B), SYN-ACK, sport=443, dport=50000
+    let tcp = pfuzz.packet.TcpHeader {
+        src_port: 443,
+        dst_port: 50000,
+        data_offset: 8,
+        flags: pfuzz.packet.TCP_FLAG_SYN | pfuzz.packet.TCP_FLAG_ACK,
+    }
+    frame.push_bytes(tcp.to_bytes())
+    // 12B TCP options
+    for _ in 0..12 { frame.push_byte(0x01) }
+    // 4B actual payload
+    frame.push_bytes([0xDE, 0xAD, 0xBE, 0xEF])
+
+    let resp = pfuzz.probe.parse_response(frame.view_of(), 1234)?
+    assert resp.src_port == 443
+    assert resp.dst_port == 50000
+    assert resp.tcp_flags == (pfuzz.packet.TCP_FLAG_SYN | pfuzz.packet.TCP_FLAG_ACK)
+    // Real payload length is 4 (NOT 16!) because TCP options (12B) are part of the header.
+    assert resp.payload_len() == 4
+
+    let m_ok = pfuzz.probe.parse_match("proto=tcp,src-port=443,tcp-flags=syn-ack,tcp-flags-not=rst,min-payload=4")?
+    assert m_ok.matches(resp)
+
+    let m_too_big = pfuzz.probe.parse_match("proto=tcp,min-payload=5")?
+    assert !m_too_big.matches(resp)
+}
+
+test "probe_rejects_non_ipv4_and_matches_icmp_type_none_vs_zero" {
+    // Non-IPv4 ARP frame (ethertype 0x0806) must be rejected by parse_response
+    let arp_eth = std.bytes.Bytes.new()
+    for _ in 0..12 { arp_eth.push_byte(0xFF) }
+    arp_eth.push_u16_be(0x0806)
+    for _ in 0..28 { arp_eth.push_byte(0x00) }
+    let bad = try {
+        let _ = pfuzz.probe.parse_response(arp_eth.view_of(), 0)?
+        false
+    } catch {
+        pfuzz.packet.ParseError { .. } => true
+    }
+    assert bad
+
+    // ICMP Dest Unreachable (type=3) must match proto=icmp (when icmp_type is None),
+    // and NOT match icmp-type=0.
+    let icmp_eth = std.bytes.Bytes.new()
+    for _ in 0..12 { icmp_eth.push_byte(0x11) }
+    icmp_eth.push_u16_be(0x0800)
+    let ip = pfuzz.packet.IpHeader.new(
+        pfuzz.packet.Ipv4Addr { a: 10, b: 0, c: 0, d: 1 },
+        pfuzz.packet.Ipv4Addr { a: 10, b: 0, c: 0, d: 2 },
+        pfuzz.packet.IP_PROTO_ICMP,
+        8,
+    )
+    icmp_eth.push_bytes(ip.to_bytes())
+    let ih = pfuzz.packet.IcmpHeader { icmp_type: 3, code: 1 }
+    icmp_eth.push_bytes(ih.to_bytes())
+
+    let resp = pfuzz.probe.parse_response(icmp_eth.view_of(), 0)?
+    let any_icmp = pfuzz.probe.parse_match("proto=icmp")?
+    assert any_icmp.matches(resp)
+    let only_reply = pfuzz.probe.parse_match("proto=icmp,icmp-type=0")?
+    assert !only_reply.matches(resp)
+    let dest_unreach = pfuzz.probe.parse_match("icmp-type=3,icmp-code=1")?
+    assert dest_unreach.matches(resp)
+}
+
+// ── Replay JSON, template vars, and range cartesian product tests ──
+
+test "replay_cli_vars_override_and_numeric_range_cartesian_product" {
+    provide { std.sys.Env.Test } {
+        let doc = r#"{
+            "vars": { "SUBNET": "192.168.1", "PORT_BASE": "22" },
+            "dry_run": true,
+            "packets": [
+                {
+                    "type": "tcp",
+                    "ip_src": "${SUBNET}.1",
+                    "ip_dst": "${SUBNET}.{1..5}",
+                    "tcp_dport": "{22..25}",
+                    "tcp_flags": "syn"
+                }
+            ]
+        }"#
+        // CLI --vars overrides SUBNET BEFORE template expansion!
+        let cli_vars: Map<str, str> = Map.new()
+        cli_vars.insert("SUBNET", "10.99.0")
+        let cfg = pfuzz.replay.load_from_str(doc, cli_vars, false)?
+
+        // 5 hosts x 4 ports = 20 distinct packets, no pointer aliasing!
+        assert cfg.packets.len() == 20
+        assert cfg.packets[0].spec.ip_src == "10.99.0.1"
+        assert cfg.packets[0].spec.ip_dst == "10.99.0.1"
+        assert cfg.packets[0].spec.tcp_dport == 22
+        assert cfg.packets[1].spec.ip_dst == "10.99.0.1"
+        assert cfg.packets[1].spec.tcp_dport == 23
+        assert cfg.packets[4].spec.ip_dst == "10.99.0.2"
+        assert cfg.packets[4].spec.tcp_dport == 22
+        assert cfg.packets[19].spec.ip_dst == "10.99.0.5"
+        assert cfg.packets[19].spec.tcp_dport == 25
+    }
+}
+
+test "replay_loads_all_example_configs" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = [
+            "examples/arp-replay.json",
+            "examples/dry-run-test.json",
+            "examples/minimal-range.json",
+            "examples/pause-test.json",
+            "examples/repeat-test.json",
+            "examples/simple-template.json",
+            "examples/templated-scan.json",
+            "examples/tls-handshake-replay.json",
+        ]
+        let empty_vars: Map<str, str> = Map.new()
+        for path in files {
+            let cfg = pfuzz.replay.load_file(path, empty_vars, true)?
+            assert !cfg.packets.is_empty()
+            // Verify every expanded packet builds a valid wire frame
+            for pkt in cfg.packets {
+                let frame = pfuzz.packet.build_frame(
+                    pkt.spec,
+                    pfuzz.packet.MacAddr.zero(),
+                    pfuzz.packet.Ipv4Addr { a: 127, b: 0, c: 0, d: 1 },
+                )?
+                assert frame.len() >= 14
+            }
+        }
+        // templated-scan.json expands 5 + 5 + 5 + 1 = 16 packets
+        let scan = pfuzz.replay.load_file("examples/templated-scan.json", empty_vars, true)?
+        assert scan.packets.len() == 16
+    }
+}
+
+test "cli_flag_parser_handles_single_and_double_dash" {
+    let opts = pfuzz.parse_cli([
+        "-type", "tcp",
+        "--ip-src", "192.168.1.10",
+        "--ip-dst=10.0.0.1",
+        "--tcp-dport", "443",
+        "--tcp-flags", "syn-ack",
+        "--dump",
+        "--count", "5",
+        "--delay", "25ms",
+    ])?
+    assert opts.spec.kind == "tcp"
+    assert opts.spec.ip_src == "192.168.1.10"
+    assert opts.spec.ip_dst == "10.0.0.1"
+    assert opts.spec.tcp_dport == 443
+    assert opts.spec.tcp_flags == "syn-ack"
+    assert opts.dump_only
+    assert opts.count == 5
+    assert opts.delay_ms == 25
+
+    // No arguments displays the usage screen
+    let empty_opts = pfuzz.parse_cli([])?
+    assert empty_opts.help
+
+    // --ui launches desktop GUI mode
+    let ui_opts = pfuzz.parse_cli(["--ui"])?
+    assert ui_opts.ui_mode && !ui_opts.help
+}
+
+// ── Native UI tests (state transitions, all modes & protocols draw) ─
+
+test "ui_craft_replay_probe_state_and_draw" {
+    provide { std.sys.Host, pfuzz.socket.RawSock } {
+        let state = pfuzz.ui_app.AppState {
+            iface: "lo0",
+            ip_src: "192.168.1.10",
+            ip_dst: "10.0.0.1",
+            tcp_dport: "443",
+            tcp_flags: "syn",
+        }
+        let cmds: ui.Cmds<pfuzz.ui_app.Msg> = ui.Cmds.new()
+
+        // Toggle ACK flag chip -> syn-ack, then build & dump hex
+        pfuzz.ui_app.handle_msg(mut state, .ToggleTcpFlag("ack"), mut cmds)
+        assert state.tcp_flags == "syn-ack"
+        pfuzz.ui_app.handle_msg(mut state, .BuildAndDump, mut cmds)
+        assert state.status_ok
+        assert state.output.contains("=== Raw Packet ===")
+        assert pfuzz.ui_app.equivalent_cli_command(state).contains("--tcp-flags syn-ack")
+
+        // Switch to Replay mode, apply --vars override, and select templated-scan preset
+        pfuzz.ui_app.handle_msg(mut state, .SetMode(1), mut cmds)
+        pfuzz.ui_app.handle_msg(mut state, .SetField(.ReplayVars, "SUBNET=10.88.0,PORT=8443"), mut cmds)
+        pfuzz.ui_app.handle_msg(mut state, .SelectExample("examples/templated-scan.json"), mut cmds)
+        assert state.status_ok
+        assert state.output.contains("10.88.0.1")
+        assert state.output.contains("10.88.0.5")
+
+        // Switch to Probe mode and verify match string assembly
+        pfuzz.ui_app.handle_msg(mut state, .SetMode(2), mut cmds)
+        let ms = pfuzz.ui_app.build_match_string(state)
+        assert ms.contains("proto=tcp") && ms.contains("tcp-flags=syn-ack")
+
+        // Exercise draw_app across all 3 modes and all 6 protocol editors without trapping
+        for m in 0..3 {
+            state.mode = m
+            for p in 0..6 {
+                state.proto_idx = p
+                let view = ui.View.empty<pfuzz.ui_app.Msg>(1220.0, 780.0)
+                view.begin()
+                pfuzz.ui_app.draw_app(state, mut view)
+                view.finish_build()
+            }
+        }
+    }
+}

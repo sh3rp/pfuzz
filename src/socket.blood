@@ -1,0 +1,188 @@
+namespace pfuzz.socket
+
+// Cross-platform raw socket and L2 capture FFI bindings backed by c/raw_sock.c
+// (Linux AF_INET/AF_PACKET + macOS AF_INET/BPF).
+
+extern service RawSock {
+    fn iface_info(
+        name: [u8],
+        mut out_name: [u8],
+        mut out_mac: [u8],
+        mut out_ip: [u8],
+        mut out_flags: [u32],
+    ) -> i32 = "pfuzz_iface_info";
+
+    fn send_ipv4(
+        iface: [u8],
+        pkt: [u8],
+        d0: u8,
+        d1: u8,
+        d2: u8,
+        d3: u8,
+    ) -> i32 = "pfuzz_send_ipv4";
+
+    fn send_ethernet(
+        iface: [u8],
+        frame: [u8],
+    ) -> i32 = "pfuzz_send_ethernet";
+
+    fn capture_open(iface: [u8]) -> i32 = "pfuzz_capture_open";
+
+    fn capture_read(fd: i32, timeout_ms: u64, mut out_buf: [u8]) -> i32 = "pfuzz_capture_read";
+
+    fn capture_close(fd: i32) -> i32 = "pfuzz_capture_close";
+}
+
+@derive(Copy, std.Eq)
+pub enum SocketErrorKind {
+    NotFound,
+    PermissionDenied,
+    InvalidFrame,
+    Io,
+}
+
+pub struct SocketError {
+    pub kind: SocketErrorKind
+    pub code: i32 = 0
+    pub message: str
+}
+
+pub fn SocketError.describe(err: SocketError) -> str {
+    match err.kind {
+        .PermissionDenied => "${err.message} (requires root / CAP_NET_RAW)",
+        .Io => "${err.message} (errno=${err.code})",
+        .NotFound | .InvalidFrame => err.message.clone(),
+    }
+}
+
+priv fn map_rc_err(rc: i32, op: str) -> SocketError {
+    let code = if rc < 0 { 0 - rc } else { rc }
+    // EPERM=1, EACCES=13 on both Linux and macOS
+    if code == 1 || code == 13 {
+        SocketError { kind: .PermissionDenied, code, message: "$op: permission denied" }
+    } else if code == 2 || code == 19 {
+        SocketError { kind: .NotFound, code, message: "$op: interface or device not found" }
+    } else {
+        SocketError { kind: .Io, code, message: "$op failed" }
+    }
+}
+
+pub struct InterfaceInfo {
+    pub name: str
+    pub mac: pfuzz.packet.MacAddr
+    pub ip: pfuzz.packet.Ipv4Addr
+    pub has_mac: bool
+    pub has_ip: bool
+}
+
+pub fn resolve_interface(requested: str) -> InterfaceInfo needs { RawSock } fails { SocketError } {
+    let name_buf: Vec<u8> = Vec.with_capacity(64)
+    for _ in 0..64 { name_buf.push(0) }
+    let mac_buf: Vec<u8> = [0, 0, 0, 0, 0, 0]
+    let ip_buf: Vec<u8> = [0, 0, 0, 0]
+    let flags_buf: Vec<u32> = [0]
+
+    let req_bytes = std.bytes.of_str(requested)
+    let rc = RawSock.iface_info(
+        req_bytes,
+        mut name_buf,
+        mut mac_buf,
+        mut ip_buf,
+        mut flags_buf,
+    )
+    if rc < 0 {
+        if requested.is_empty() {
+            fail map_rc_err(rc, "auto-detect network interface")
+        } else {
+            fail map_rc_err(rc, "interface $requested")
+        }
+    }
+
+    let name_len = rc.to_u64()
+    let resolved_name = try {
+        std.text.from_utf8_slice(name_buf.slice(0, name_len))?
+    } catch {
+        std.Malformed { .. } => requested.clone()
+    }
+    let flags = flags_buf[0]
+    let mac = pfuzz.packet.MacAddr {
+        b0: mac_buf[0],
+        b1: mac_buf[1],
+        b2: mac_buf[2],
+        b3: mac_buf[3],
+        b4: mac_buf[4],
+        b5: mac_buf[5],
+    }
+    let ip = if (flags & 2) != 0 {
+        let parsed = pfuzz.packet.Ipv4Addr { a: ip_buf[0], b: ip_buf[1], c: ip_buf[2], d: ip_buf[3] }
+        if parsed == pfuzz.packet.Ipv4Addr.zero() {
+            pfuzz.packet.Ipv4Addr { a: 127, b: 0, c: 0, d: 1 }
+        } else {
+            parsed
+        }
+    } else {
+        pfuzz.packet.Ipv4Addr { a: 127, b: 0, c: 0, d: 1 }
+    }
+
+    InterfaceInfo {
+        name: resolved_name,
+        mac,
+        ip,
+        has_mac: (flags & 1) != 0,
+        has_ip: (flags & 2) != 0,
+    }
+}
+
+pub fn send_ipv4(iface: str, pkt: [u8], dst: pfuzz.packet.Ipv4Addr) needs { RawSock } fails { SocketError } {
+    if pkt.len() < 20 {
+        fail SocketError { kind: .InvalidFrame, message: "packet too short for IPv4 (${pkt.len()} bytes)" }
+    }
+    let iface_bytes = std.bytes.of_str(iface)
+    let rc = RawSock.send_ipv4(iface_bytes, pkt, dst.a, dst.b, dst.c, dst.d)
+    if rc < 0 {
+        fail map_rc_err(rc, "send_ipv4($iface)")
+    }
+}
+
+pub fn send_ethernet(iface: str, frame: [u8]) needs { RawSock } fails { SocketError } {
+    if frame.len() < 14 {
+        fail SocketError { kind: .InvalidFrame, message: "frame too short for Ethernet (${frame.len()} bytes)" }
+    }
+    let iface_bytes = std.bytes.of_str(iface)
+    let rc = RawSock.send_ethernet(iface_bytes, frame)
+    if rc < 0 {
+        fail map_rc_err(rc, "send_ethernet($iface)")
+    }
+}
+
+pub linear struct CaptureHandle {
+    priv fd: i32
+}
+
+pub fn CaptureHandle.open(iface: str) -> CaptureHandle needs { RawSock } fails { SocketError } {
+    let iface_bytes = std.bytes.of_str(iface)
+    let fd = RawSock.capture_open(iface_bytes)
+    if fd < 0 {
+        fail map_rc_err(fd, "capture_open($iface)")
+    }
+    CaptureHandle { fd }
+}
+
+// Returns .Some(frame) if a packet arrived, .None on timeout.
+pub fn CaptureHandle.read(h: CaptureHandle, timeout_ms: u64) -> Option<Vec<u8>> needs { RawSock } fails { SocketError } {
+    let buf: Vec<u8> = Vec.with_capacity(65536)
+    for _ in 0..65536 { buf.push(0) }
+    let rc = RawSock.capture_read(h.fd, timeout_ms, mut buf)
+    if rc < 0 {
+        fail map_rc_err(rc, "capture_read")
+    }
+    if rc == 0 {
+        return .None
+    }
+    .Some(buf.slice(0, rc.to_u64()))
+}
+
+pub fn CaptureHandle.close(move h: CaptureHandle) needs { RawSock } {
+    let CaptureHandle { fd } = h
+    let _ = RawSock.capture_close(fd)
+}

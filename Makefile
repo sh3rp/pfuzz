@@ -1,30 +1,23 @@
-.PHONY: build test clean vet fmt
+.PHONY: build ui test check lint clean
 
+BLOOD ?= blood
 BIN := ./bin/pfuzz
-PKG := ./cmd/pfuzz/...
-ALL := ./...
 
-build: $(BIN)
-
-$(BIN): $(shell find . -name '*.go' -not -path './vendor/*')
+build:
 	mkdir -p bin
-	go build -o $(BIN) $(PKG)
+	$(BLOOD) build pfuzz.main -o $(BIN)
+
+ui: build
+	$(BIN) --ui
 
 test:
-	go test $(ALL) -v -count=1 -race -cover
+	$(BLOOD) test
 
-test-short:
-	go test $(ALL) -v -count=1 -short -race
+check:
+	$(BLOOD) check
 
-cover:
-	go test $(ALL) -v -count=1 -race -coverprofile=coverage.out
-	go tool cover -html=coverage.out -o coverage.html
-
-vet:
-	go vet $(ALL)
-
-fmt:
-	gofmt -s -w .
+lint:
+	$(BLOOD) lint
 
 clean:
-	rm -rf bin coverage.out coverage.html
+	rm -rf bin .blood

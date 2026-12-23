@@ -1,0 +1,345 @@
+namespace pfuzz.probe
+
+// Send-and-wait network probing with response parsing and AND-ed filtering.
+// Fixes Go-version bugs:
+//   - Opens capture handle BEFORE transmitting (no send-before-listen race).
+//   - Uses Option<u8> for icmp_type/icmp_code instead of a 255 sentinel.
+//   - Parses real TCP Data Offset (including options) for min_payload_len.
+//   - Validates EtherType (0x0800 / 802.1Q VLAN) and IPv4 IHL bounds.
+//   - Treats timeout cleanly as end-of-wait rather than an I/O error.
+
+@derive(Copy)
+pub struct Matcher {
+    pub src_ip: Option<pfuzz.packet.Ipv4Addr> = .None
+    pub dst_ip: Option<pfuzz.packet.Ipv4Addr> = .None
+    pub proto: Option<u8> = .None
+    pub src_port: Option<u16> = .None
+    pub dst_port: Option<u16> = .None
+    pub tcp_flags: u16 = 0
+    pub tcp_flags_not: u16 = 0
+    pub icmp_type: Option<u8> = .None
+    pub icmp_code: Option<u8> = .None
+    pub min_payload_len: u64 = 0
+}
+
+pub fn Matcher.empty() -> Matcher {
+    Matcher {}
+}
+
+pub fn Matcher.is_empty(m: Matcher) -> bool {
+    m.src_ip.is_none()
+        && m.dst_ip.is_none()
+        && m.proto.is_none()
+        && m.src_port.is_none()
+        && m.dst_port.is_none()
+        && m.tcp_flags == 0
+        && m.tcp_flags_not == 0
+        && m.icmp_type.is_none()
+        && m.icmp_code.is_none()
+        && m.min_payload_len == 0
+}
+
+pub struct Response {
+    pub raw: Vec<u8>
+    pub src_ip: pfuzz.packet.Ipv4Addr
+    pub dst_ip: pfuzz.packet.Ipv4Addr
+    pub proto: u8
+    pub src_port: u16 = 0
+    pub dst_port: u16 = 0
+    pub tcp_flags: u16 = 0
+    pub icmp_type: u8 = 0
+    pub icmp_code: u8 = 0
+    pub header_len: u64 = 0
+    pub received_ns: u64 = 0
+}
+
+pub fn Response.payload_len(r: Response) -> u64 {
+    if r.raw.len() > r.header_len { r.raw.len() - r.header_len } else { 0 }
+}
+
+pub fn parse_response(frame: [u8], received_ns: u64) -> Response fails { pfuzz.packet.ParseError } {
+    if frame.len() < 34 {
+        fail pfuzz.packet.ParseError { message: "frame too short: ${frame.len()} bytes" }
+    }
+
+    let eth_type = (frame[12].to_u16() << 8) | frame[13].to_u16()
+    let ip_offset: u64 = if eth_type == pfuzz.packet.ETHER_TYPE_IPV4 {
+        14
+    } else if eth_type == pfuzz.packet.ETHER_TYPE_VLAN {
+        if frame.len() < 38 {
+            fail pfuzz.packet.ParseError { message: "VLAN frame too short" }
+        }
+        let inner = (frame[16].to_u16() << 8) | frame[17].to_u16()
+        if inner != pfuzz.packet.ETHER_TYPE_IPV4 {
+            fail pfuzz.packet.ParseError { message: "non-IPv4 VLAN ethertype: $inner" }
+        }
+        18
+    } else {
+        fail pfuzz.packet.ParseError { message: "non-IPv4 ethertype: $eth_type" }
+    }
+
+    let ver = frame[ip_offset] >> 4
+    if ver != 4 {
+        fail pfuzz.packet.ParseError { message: "not IPv4: version $ver" }
+    }
+    let ip_hl = (frame[ip_offset] & 0x0F).to_u64() * 4
+    if ip_hl < 20 || ip_offset + ip_hl > frame.len() {
+        fail pfuzz.packet.ParseError { message: "invalid IPv4 header length: $ip_hl" }
+    }
+
+    let proto = frame[ip_offset + 9]
+    let src_ip = pfuzz.packet.Ipv4Addr {
+        a: frame[ip_offset + 12],
+        b: frame[ip_offset + 13],
+        c: frame[ip_offset + 14],
+        d: frame[ip_offset + 15],
+    }
+    let dst_ip = pfuzz.packet.Ipv4Addr {
+        a: frame[ip_offset + 16],
+        b: frame[ip_offset + 17],
+        c: frame[ip_offset + 18],
+        d: frame[ip_offset + 19],
+    }
+
+    let l4_offset = ip_offset + ip_hl
+    let src_port: u16 = 0
+    let dst_port: u16 = 0
+    let tcp_flags: u16 = 0
+    let icmp_type: u8 = 0
+    let icmp_code: u8 = 0
+    let header_len = l4_offset
+
+    if proto == pfuzz.packet.IP_PROTO_TCP {
+        if l4_offset + 20 > frame.len() {
+            fail pfuzz.packet.ParseError { message: "TCP header truncated" }
+        }
+        src_port = (frame[l4_offset].to_u16() << 8) | frame[l4_offset + 1].to_u16()
+        dst_port = (frame[l4_offset + 2].to_u16() << 8) | frame[l4_offset + 3].to_u16()
+        let data_off = (frame[l4_offset + 12] >> 4).to_u64() * 4
+        if data_off < 20 || l4_offset + data_off > frame.len() {
+            fail pfuzz.packet.ParseError { message: "invalid TCP data offset: $data_off" }
+        }
+        tcp_flags = frame[l4_offset + 13].to_u16() | (((frame[l4_offset + 12] & 0x01).to_u16()) << 8)
+        header_len = l4_offset + data_off
+    } else if proto == pfuzz.packet.IP_PROTO_UDP {
+        if l4_offset + 8 > frame.len() {
+            fail pfuzz.packet.ParseError { message: "UDP header truncated" }
+        }
+        src_port = (frame[l4_offset].to_u16() << 8) | frame[l4_offset + 1].to_u16()
+        dst_port = (frame[l4_offset + 2].to_u16() << 8) | frame[l4_offset + 3].to_u16()
+        header_len = l4_offset + 8
+    } else if proto == pfuzz.packet.IP_PROTO_ICMP {
+        if l4_offset + 8 > frame.len() {
+            fail pfuzz.packet.ParseError { message: "ICMP header truncated" }
+        }
+        icmp_type = frame[l4_offset]
+        icmp_code = frame[l4_offset + 1]
+        header_len = l4_offset + 8
+    }
+
+    let raw_copy = std.bytes.Bytes.with_capacity(frame.len())
+    raw_copy.push_bytes(frame)
+    Response {
+        raw: std.bytes.Bytes.into_vec(move raw_copy),
+        src_ip,
+        dst_ip,
+        proto,
+        src_port,
+        dst_port,
+        tcp_flags,
+        icmp_type,
+        icmp_code,
+        header_len,
+        received_ns,
+    }
+}
+
+pub fn Matcher.matches(m: Matcher, r: Response) -> bool {
+    if m.is_empty() {
+        return true
+    }
+    if m.src_ip is .Some(want) && r.src_ip != want {
+        return false
+    }
+    if m.dst_ip is .Some(want) && r.dst_ip != want {
+        return false
+    }
+    if m.proto is .Some(want) && r.proto != want {
+        return false
+    }
+    if m.src_port is .Some(want) && r.src_port != want {
+        return false
+    }
+    if m.dst_port is .Some(want) && r.dst_port != want {
+        return false
+    }
+    if m.tcp_flags != 0 && (r.tcp_flags & m.tcp_flags) != m.tcp_flags {
+        return false
+    }
+    if m.tcp_flags_not != 0 && (r.tcp_flags & m.tcp_flags_not) != 0 {
+        return false
+    }
+    if m.icmp_type is .Some(want) {
+        if r.proto != pfuzz.packet.IP_PROTO_ICMP || r.icmp_type != want {
+            return false
+        }
+    }
+    if m.icmp_code is .Some(want) {
+        if r.proto != pfuzz.packet.IP_PROTO_ICMP || r.icmp_code != want {
+            return false
+        }
+    }
+    if m.min_payload_len > 0 && r.payload_len() < m.min_payload_len {
+        return false
+    }
+    true
+}
+
+pub fn parse_match(spec: str) -> Matcher fails { pfuzz.packet.ParseError } {
+    let m = Matcher.empty()
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        return m
+    }
+    for pair in trimmed.split(",") {
+        let p = pair.trim()
+        if p.is_empty() {
+            continue
+        }
+        let eq_pos = try {
+            p.find("=")?
+        } catch {
+            NotFound => fail pfuzz.packet.ParseError { message: "invalid match pair [${p}] (expected key=value)" }
+        }
+        let k = p[0..eq_pos].trim()
+        let v = p[eq_pos + 1..p.len()].trim()
+        match k {
+            "src-ip" => { m.src_ip = .Some(pfuzz.packet.parse_ipv4(v)?) },
+            "dst-ip" => { m.dst_ip = .Some(pfuzz.packet.parse_ipv4(v)?) },
+            "proto" => { m.proto = .Some(parse_proto(v)?) },
+            "src-port" => {
+                let n = pfuzz.packet.parse_u64_auto(v)?
+                if n > 65535 { fail pfuzz.packet.ParseError { message: "src-port out of range: $v" } }
+                m.src_port = .Some(n.to_u16())
+            },
+            "dst-port" => {
+                let n = pfuzz.packet.parse_u64_auto(v)?
+                if n > 65535 { fail pfuzz.packet.ParseError { message: "dst-port out of range: $v" } }
+                m.dst_port = .Some(n.to_u16())
+            },
+            "tcp-flags" => { m.tcp_flags = pfuzz.packet.parse_tcp_flags(v) },
+            "tcp-flags-not" => { m.tcp_flags_not = pfuzz.packet.parse_tcp_flags(v) },
+            "icmp-type" => {
+                let n = pfuzz.packet.parse_u64_auto(v)?
+                if n > 255 { fail pfuzz.packet.ParseError { message: "icmp-type out of range: $v" } }
+                m.icmp_type = .Some(n.to_u8())
+            },
+            "icmp-code" => {
+                let n = pfuzz.packet.parse_u64_auto(v)?
+                if n > 255 { fail pfuzz.packet.ParseError { message: "icmp-code out of range: $v" } }
+                m.icmp_code = .Some(n.to_u8())
+            },
+            "min-payload" => {
+                m.min_payload_len = pfuzz.packet.parse_u64_auto(v)?
+            },
+            _ => fail pfuzz.packet.ParseError { message: "unknown match key: $k" },
+        }
+    }
+    m
+}
+
+priv fn parse_proto(v: str) -> u8 fails { pfuzz.packet.ParseError } {
+    match pfuzz.packet.ascii_lower(v) {
+        "tcp" => pfuzz.packet.IP_PROTO_TCP,
+        "udp" => pfuzz.packet.IP_PROTO_UDP,
+        "icmp" => pfuzz.packet.IP_PROTO_ICMP,
+        "ospf" => pfuzz.packet.IP_PROTO_OSPF,
+        _ => {
+            let n = pfuzz.packet.parse_u64_auto(v)?
+            if n > 255 { fail pfuzz.packet.ParseError { message: "invalid proto: $v" } }
+            n.to_u8()
+        },
+    }
+}
+
+pub struct Probe {
+    pub iface: str
+    pub packet: Vec<u8>
+    pub is_ethernet: bool = false
+    pub matcher: Matcher = Matcher {}
+    pub timeout_ms: u64 = 5000
+    pub count: i64 = 1
+    pub dry_run: bool = false
+}
+
+pub fn Probe.run(p: Probe) -> Vec<Response> needs { pfuzz.socket.RawSock, std.sys.Clock } fails { pfuzz.socket.SocketError } {
+    let timeout_ms = if p.timeout_ms == 0 { 5000 } else { p.timeout_ms }
+
+    // Open capture BEFORE sending so fast replies cannot race ahead of socket bind.
+    let cap = pfuzz.socket.CaptureHandle.open(p.iface)?
+    defer cap.close()
+
+    if !p.dry_run {
+        if p.is_ethernet {
+            pfuzz.socket.send_ethernet(p.iface, p.packet)?
+        } else {
+            if p.packet.len() < 20 {
+                fail pfuzz.socket.SocketError { kind: .InvalidFrame, message: "packet too short for IPv4 header" }
+            }
+            let dst = pfuzz.packet.Ipv4Addr {
+                a: p.packet[16],
+                b: p.packet[17],
+                c: p.packet[18],
+                d: p.packet[19],
+            }
+            pfuzz.socket.send_ipv4(p.iface, p.packet, dst)?
+        }
+    }
+
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1000000
+    let responses: Vec<Response> = []
+    let want_count: u64 = if p.count == 0 { 1 } else if p.count > 0 { p.count.to_u64() } else { 0 }
+
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            break
+        }
+        let rem_ms = (deadline_ns - now + 999999) / 1000000
+        let frame_opt = cap.read(rem_ms)?
+        let .Some(frame) = frame_opt else {
+            break
+        }
+        let parsed = try {
+            Option.Some(parse_response(frame, std.sys.Clock.now())?)
+        } catch {
+            pfuzz.packet.ParseError { .. } => .None
+        }
+        if parsed is .Some(resp) {
+            if p.matcher.matches(resp) {
+                responses.push(move resp)
+                if want_count > 0 && responses.len() >= want_count {
+                    break
+                }
+            }
+        }
+    }
+
+    responses
+}
+
+pub fn format_response(index: u64, r: Response) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[$index] ${r.src_ip.to_str()} -> ${r.dst_ip.to_str()}  proto=${r.proto}  len=${r.raw.len()}\n")
+    if r.proto == pfuzz.packet.IP_PROTO_TCP {
+        let flags = pfuzz.packet.format_tcp_flags(r.tcp_flags)
+        out.push_str("    TCP ${r.src_port} -> ${r.dst_port}  flags=$flags\n")
+    } else if r.proto == pfuzz.packet.IP_PROTO_UDP {
+        out.push_str("    UDP ${r.src_port} -> ${r.dst_port}\n")
+    } else if r.proto == pfuzz.packet.IP_PROTO_ICMP {
+        out.push_str("    ICMP type=${r.icmp_type} code=${r.icmp_code}\n")
+    }
+    out.push_str(pfuzz.packet.hex_dump(r.raw))
+    out.push_str("\n")
+    out.to_str() ?? ""
+}

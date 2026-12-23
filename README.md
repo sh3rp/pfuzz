@@ -4,16 +4,20 @@ Raw socket packet fuzzer — craft, send, and probe packets at every layer witho
 
 ## Build
 
+Requires the [Blood](https://github.com/anomalyco/blood) toolchain (`0.0.19+`) and Clang 16+.
+
 ```bash
-go build -o pfuzz ./cmd/pfuzz
+blood build pfuzz.main -o bin/pfuzz
+# or: make build
 ```
 
-Requires root (raw sockets).
+Raw socket transmit and capture support both **Linux** (`AF_INET`/`AF_PACKET`) and **macOS** (`AF_INET`/`/dev/bpf*`). Transmitting or probing requires root (`CAP_NET_RAW` on Linux).
 
 ## Usage
 
-```
-pfuzz --dump -type <tcp|udp|icmp|arp|ethernet> [flags]
+```bash
+pfuzz --ui                                             # Launch native desktop GUI
+pfuzz --dump -type <tcp|udp|icmp|arp|ethernet> [flags] # Build & hex-dump packet
 ```
 
 `--dump` shows the raw hex packet without sending. Drop it to actually transmit.
@@ -83,7 +87,7 @@ workflows like port scans, protocol state machines, or fuzzing campaigns.
       "tcp_flags": "syn",
       "ip_ttl": 64,
       "pause": "50ms",          // per-packet pause (overrides global)
-      "repeat": 3               // send this packet N times (0 = infinite)
+      "repeat": 3               // send this packet N times (-1 = infinite)
     }
   ]
 }
@@ -126,7 +130,7 @@ All packet fields mirror the CLI flags but use JSON keys (snake_case):
 | `src_mac`      | Source MAC (auto-detected if omitted)|
 | `eth_type`     | EtherType (e.g. `"0x0800"`, `"0x0806") |
 | `pause`        | Wait duration before next packet     |
-| `repeat`       | Number of sends (0 = infinite)       |
+| `repeat`       | Number of sends (`-1` = infinite, `0`/omitted = once) |
 
 ### Template expansion
 
@@ -260,42 +264,39 @@ sudo ./pfuzz --probe -type tcp --ip-dst 10.0.0.1 --tcp-flags syn -count 3 \
   --timeout 5s --match "src-ip=10.0.0.1"
 ```
 
-### Using as a library
+### Using as a Blood package
 
-```go
-import "pfuzz/pkg/probe"
-
-// Build your packet (e.g. using pfuzz/pkg/packet), then:
-p := &probe.Probe{
-    Iface:   myInterface,
-    Packet:  rawPacketBytes,
-    Matcher: probe.Matcher{
-        Proto:       packet.IPProtoTCP,
-        SrcPort:     443,
-        TCPFlags:    packet.TCPFlagSYN | packet.TCPFlagACK,
-        TCPFlagsNot: packet.TCPFlagRST,
-    },
-    Timeout: 5 * time.Second,
+```blood
+let matcher = pfuzz.probe.Matcher {
+    proto: .Some(pfuzz.packet.IP_PROTO_TCP),
+    src_port: .Some(443),
+    tcp_flags: pfuzz.packet.TCP_FLAG_SYN | pfuzz.packet.TCP_FLAG_ACK,
+    tcp_flags_not: pfuzz.packet.TCP_FLAG_RST,
 }
-responses, err := p.Run()
-if err != nil {
-    log.Fatal(err)
+let p = pfuzz.probe.Probe {
+    iface: "en0",
+    packet: raw_packet_bytes,
+    matcher,
+    timeout_ms: 5000,
 }
-for _, r := range responses {
-    fmt.Printf("%s → %s  proto=%d  flags=0x%04x\n",
-        r.SrcIP, r.DstIP, r.Proto, r.TCPFlags)
-}
+let responses = p.run()?
 ```
 
 ## Architecture
 
 ```
 pfuzz/
-├── cmd/pfuzz/main.go     # CLI flags, packet dispatch, hex dump, probe
-├── pkg/packet/           # Ethernet, ARP, IPv4, TCP, UDP, ICMP, OSPF builders
-├── pkg/replay/           # JSON replay loader and session runner
-├── pkg/socket/           # AF_INET/SOCK_RAW + AF_PACKET/SOCK_RAW senders
-└── pkg/probe/            # Send-and-wait probe with response matching
+├── package.blood         # Blood package manifest + FFI link config
+├── c/raw_sock.c          # Cross-platform Linux (AF_PACKET) + macOS (BPF) raw socket shim
+├── src/
+│   ├── main.blood        # CLI flags, dump/send loop, replay & probe entry point
+│   ├── ui_app.blood      # Native desktop GUI (Craft & Send, Replay, Probe)
+│   ├── packet.blood      # Ethernet, ARP, IPv4, TCP, UDP, ICMP, OSPF builders & checksums
+│   ├── replay.blood      # JSON replay loader, template/range expander & session runner
+│   ├── probe.blood       # Race-free send-and-wait probe & response matcher
+│   ├── socket.blood      # extern service RawSock FFI bindings + linear CaptureHandle
+│   └── pfuzz_tests.blood # Unit & integration test suite
+└── examples/             # JSON replay scenarios
 ```
 
 ### Socket strategy

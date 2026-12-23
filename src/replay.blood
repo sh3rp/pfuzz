@@ -1,0 +1,710 @@
+namespace pfuzz.replay
+
+// JSON replay loader, template/range expansion engine, and timed replay session.
+// Fixes Go-version bugs:
+//   - Merges CLI --vars overrides BEFORE template expansion.
+//   - Expands {min..max} ranges on BOTH string fields and numeric fields (e.g. tcp_dport: "{22..25}").
+//   - Deep value copies prevent pointer aliasing across expanded packets.
+//   - Proper JSON string unescaping via std.json.Cursor.
+
+pub struct ReplayError {
+    pub message: str
+}
+
+// Raw unexpanded packet entry (every field kept as raw string until after
+// variable substitution + range cartesian product expansion).
+pub struct RawPacket {
+    pub kind: str = ""
+    pub pause_ms: u64 = 0
+    pub repeat: str = ""
+
+    pub dst_mac: str = ""
+    pub src_mac: str = ""
+    pub eth_type: str = ""
+
+    pub ip_src: str = ""
+    pub ip_dst: str = ""
+    pub ip_ttl: str = ""
+    pub ip_id: str = ""
+    pub ip_dscp: str = ""
+    pub ip_df: str = ""
+
+    pub tcp_sport: str = ""
+    pub tcp_dport: str = ""
+    pub tcp_seq: str = ""
+    pub tcp_ack: str = ""
+    pub tcp_flags: str = ""
+    pub tcp_window: str = ""
+    pub tcp_payload: str = ""
+
+    pub udp_sport: str = ""
+    pub udp_dport: str = ""
+    pub udp_payload: str = ""
+
+    pub icmp_type: str = ""
+    pub icmp_code: str = ""
+    pub icmp_id: str = ""
+    pub icmp_seq: str = ""
+    pub icmp_payload: str = ""
+
+    pub ospf_type: str = ""
+    pub ospf_rid: str = ""
+    pub ospf_aid: str = ""
+    pub ospf_net: str = ""
+    pub ospf_hello_int: str = ""
+    pub ospf_dr_pri: str = ""
+    pub ospf_dead_int: str = ""
+    pub ospf_dr: str = ""
+    pub ospf_fdr: str = ""
+    pub ospf_neighbors: str = ""
+    pub ospf_lsa: str = ""
+
+    pub arp_op: str = ""
+    pub arp_src: str = ""
+    pub arp_dst: str = ""
+    pub arp_src_mac: str = ""
+    pub arp_dst_mac: str = ""
+}
+
+pub struct ResolvedPacket {
+    pub spec: pfuzz.packet.PacketSpec
+    pub pause_ms: u64 = 0
+    // 0/omitted => 1, N > 0 => N, < 0 => infinite
+    pub repeat: i64 = 1
+}
+
+pub struct Config {
+    pub interface: str = ""
+    pub pause_ms: u64 = 0
+    pub dry_run: bool = false
+    pub vars: Map<str, str>
+    pub packets: Vec<ResolvedPacket>
+}
+
+// ── Template expansion ─────────────────────────────────────────────
+
+// Substitute ${VAR} and ${VAR:default}.
+// Precedence: vars map -> process environment -> default -> literal.
+pub fn substitute_vars(input: str, vars: Map<str, str>) -> str needs { std.sys.Env } {
+    if !input.contains("$${") {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    let n = input.len()
+    while i < n {
+        if i + 1 < n && input.byte(i) == '$' && input.byte(i + 1) == '{' {
+            let close = find_byte_from(input, '}', i + 2)
+            if close is .Some(end) {
+                let inner = input[i + 2..end]
+                let colon = find_byte_from(inner, ':', 0)
+                let name = if colon is .Some(c) { inner[0..c].clone() } else { inner.clone() }
+                let has_def = colon.is_some()
+                let def_val = if colon is .Some(c) { inner[c + 1..inner.len()].clone() } else { "" }
+
+                if is_ident(name) {
+                    if vars.get_view(name) is .Some(v) {
+                        out.push_str(v)
+                    } else if std.sys.Env.var(name) is .Some(ev) {
+                        out.push_str(ev)
+                    } else if has_def {
+                        out.push_str(def_val)
+                    } else {
+                        out.push_str(input[i..end + 1])
+                    }
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(input.byte(i))
+        i += 1
+    }
+    out.to_str() ?? input.clone()
+}
+
+priv fn find_byte_from(s: str, target: u8, start: u64) -> Option<u64> {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_ident(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let c0 = s.byte(0)
+    let first_ok = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_'
+    if !first_ok {
+        return false
+    }
+    for i in 1..s.len() {
+        let ch = s.byte(i)
+        let ok = (ch >= 'a' && ch <= 'z')
+            || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9')
+            || ch == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_digits(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch < '0' || ch > '9' {
+            return .None
+        }
+    }
+    try {
+        Option.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+// Expand all {min..max} numeric range tokens inside a single string (recursively left-to-right).
+pub fn expand_ranges(input: str) -> Vec<str> {
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        if input.byte(i) == '{' {
+            if find_byte_from(input, '}', i + 1) is .Some(end) {
+                let inner = input[i + 1..end]
+                let found_dots = try inner.find("..")
+                if found_dots is .Ok(dots) {
+                    let lo_s = inner[0..dots]
+                    let hi_s = inner[dots + 2..inner.len()]
+                    if parse_digits(lo_s) is .Some(lo) {
+                        if parse_digits(hi_s) is .Some(hi) {
+                            if lo <= hi {
+                                let prefix = input[0..i].clone()
+                                let suffix = input[end + 1..n].clone()
+                                let suffix_exp = expand_ranges(suffix)
+                                let out: Vec<str> = []
+                                for v in lo..=hi {
+                                    for tail in suffix_exp {
+                                        out.push("${prefix}${v}${tail}")
+                                    }
+                                }
+                                return out
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    [input.clone()]
+}
+
+// Apply variable substitution first, then expand {min..max} across ALL fields of a RawPacket
+// using full cartesian product (including numeric fields like tcp_dport: "{22..25}").
+priv fn expand_raw_packet(raw: RawPacket, vars: Map<str, str>) -> Vec<RawPacket> needs { std.sys.Env } {
+    // 1. Collect all 35 template-capable fields in fixed order, applying ${VAR} substitution first.
+    let vals: Vec<str> = [
+        substitute_vars(raw.kind, vars),
+        substitute_vars(raw.repeat, vars),
+        substitute_vars(raw.dst_mac, vars),
+        substitute_vars(raw.src_mac, vars),
+        substitute_vars(raw.eth_type, vars),
+        substitute_vars(raw.ip_src, vars),
+        substitute_vars(raw.ip_dst, vars),
+        substitute_vars(raw.ip_ttl, vars),
+        substitute_vars(raw.ip_id, vars),
+        substitute_vars(raw.ip_dscp, vars),
+        substitute_vars(raw.ip_df, vars),
+        substitute_vars(raw.tcp_sport, vars),
+        substitute_vars(raw.tcp_dport, vars),
+        substitute_vars(raw.tcp_seq, vars),
+        substitute_vars(raw.tcp_ack, vars),
+        substitute_vars(raw.tcp_flags, vars),
+        substitute_vars(raw.tcp_window, vars),
+        substitute_vars(raw.tcp_payload, vars),
+        substitute_vars(raw.udp_sport, vars),
+        substitute_vars(raw.udp_dport, vars),
+        substitute_vars(raw.udp_payload, vars),
+        substitute_vars(raw.icmp_type, vars),
+        substitute_vars(raw.icmp_code, vars),
+        substitute_vars(raw.icmp_id, vars),
+        substitute_vars(raw.icmp_seq, vars),
+        substitute_vars(raw.icmp_payload, vars),
+        substitute_vars(raw.ospf_type, vars),
+        substitute_vars(raw.ospf_rid, vars),
+        substitute_vars(raw.ospf_aid, vars),
+        substitute_vars(raw.ospf_net, vars),
+        substitute_vars(raw.ospf_hello_int, vars),
+        substitute_vars(raw.ospf_dr_pri, vars),
+        substitute_vars(raw.ospf_dead_int, vars),
+        substitute_vars(raw.ospf_dr, vars),
+        substitute_vars(raw.ospf_fdr, vars),
+        substitute_vars(raw.ospf_neighbors, vars),
+        substitute_vars(raw.ospf_lsa, vars),
+        substitute_vars(raw.arp_op, vars),
+        substitute_vars(raw.arp_src, vars),
+        substitute_vars(raw.arp_dst, vars),
+        substitute_vars(raw.arp_src_mac, vars),
+        substitute_vars(raw.arp_dst_mac, vars),
+    ]
+
+    // 2. Find every field that expands to >1 value via {min..max}.
+    let range_indices: Vec<u64> = []
+    let range_choices: Vec<Vec<str>> = []
+    for idx in 0..vals.len() {
+        let exp = expand_ranges(vals[idx])
+        if exp.len() > 1 {
+            range_indices.push(idx)
+            range_choices.push(move exp)
+        }
+    }
+
+    let total: u64 = 1
+    for ch in range_choices {
+        total *= ch.len()
+    }
+
+    let out: Vec<RawPacket> = Vec.with_capacity(total)
+    for combo_i in 0..total {
+        let row = vals.clone()
+        let rem = combo_i
+        let dim = range_indices.len()
+        while dim > 0 {
+            dim -= 1
+            let choices_len = range_choices[dim].len()
+            let pick = rem % choices_len
+            rem /= choices_len
+            row[range_indices[dim]] = range_choices[dim][pick].clone()
+        }
+        out.push(RawPacket {
+            kind: row[0].clone(),
+            pause_ms: raw.pause_ms,
+            repeat: row[1].clone(),
+            dst_mac: row[2].clone(),
+            src_mac: row[3].clone(),
+            eth_type: row[4].clone(),
+            ip_src: row[5].clone(),
+            ip_dst: row[6].clone(),
+            ip_ttl: row[7].clone(),
+            ip_id: row[8].clone(),
+            ip_dscp: row[9].clone(),
+            ip_df: row[10].clone(),
+            tcp_sport: row[11].clone(),
+            tcp_dport: row[12].clone(),
+            tcp_seq: row[13].clone(),
+            tcp_ack: row[14].clone(),
+            tcp_flags: row[15].clone(),
+            tcp_window: row[16].clone(),
+            tcp_payload: row[17].clone(),
+            udp_sport: row[18].clone(),
+            udp_dport: row[19].clone(),
+            udp_payload: row[20].clone(),
+            icmp_type: row[21].clone(),
+            icmp_code: row[22].clone(),
+            icmp_id: row[23].clone(),
+            icmp_seq: row[24].clone(),
+            icmp_payload: row[25].clone(),
+            ospf_type: row[26].clone(),
+            ospf_rid: row[27].clone(),
+            ospf_aid: row[28].clone(),
+            ospf_net: row[29].clone(),
+            ospf_hello_int: row[30].clone(),
+            ospf_dr_pri: row[31].clone(),
+            ospf_dead_int: row[32].clone(),
+            ospf_dr: row[33].clone(),
+            ospf_fdr: row[34].clone(),
+            ospf_neighbors: row[35].clone(),
+            ospf_lsa: row[36].clone(),
+            arp_op: row[37].clone(),
+            arp_src: row[38].clone(),
+            arp_dst: row[39].clone(),
+            arp_src_mac: row[40].clone(),
+            arp_dst_mac: row[41].clone(),
+        })
+    }
+    out
+}
+
+priv fn parse_opt_u64(s: str, default: u64, field: str) -> u64 fails { ReplayError } {
+    if s.trim().is_empty() {
+        return default
+    }
+    try {
+        pfuzz.packet.parse_u64_auto(s)?
+    } catch {
+        pfuzz.packet.ParseError { message } => fail ReplayError { message: "$field: $message" }
+    }
+}
+
+priv fn parse_opt_bool(s: str, default: bool, field: str) -> bool fails { ReplayError } {
+    let t = pfuzz.packet.ascii_lower(s.trim())
+    if t.is_empty() {
+        return default
+    }
+    match t {
+        "true" | "1" | "yes" => true,
+        "false" | "0" | "no" => false,
+        _ => fail ReplayError { message: "$field: invalid bool [${s}]" },
+    }
+}
+
+priv fn resolve_raw_packet(move r: RawPacket) -> ResolvedPacket fails { ReplayError } {
+    if r.kind.trim().is_empty() {
+        fail ReplayError { message: "packet missing required 'type' field" }
+    }
+    let repeat: i64 = if r.repeat.trim().is_empty() {
+        1
+    } else {
+        let parsed = try {
+            pfuzz.packet.parse_i64_str(r.repeat)?
+        } catch {
+            pfuzz.packet.ParseError { message } => fail ReplayError { message: "repeat: $message" }
+        }
+        if parsed == 0 { 1 } else { parsed }
+    }
+
+    let spec = pfuzz.packet.PacketSpec {
+        kind: r.kind,
+        dst_mac: r.dst_mac,
+        src_mac: r.src_mac,
+        eth_type: r.eth_type,
+        ip_src: r.ip_src,
+        ip_dst: r.ip_dst,
+        ip_ttl: parse_opt_u64(r.ip_ttl, 64, "ip_ttl")?,
+        ip_id: parse_opt_u64(r.ip_id, 0, "ip_id")?,
+        ip_dscp: parse_opt_u64(r.ip_dscp, 0, "ip_dscp")?,
+        ip_df: parse_opt_bool(r.ip_df, true, "ip_df")?,
+        tcp_sport: parse_opt_u64(r.tcp_sport, 0, "tcp_sport")?,
+        tcp_dport: parse_opt_u64(r.tcp_dport, 80, "tcp_dport")?,
+        tcp_seq: parse_opt_u64(r.tcp_seq, 0, "tcp_seq")?,
+        tcp_ack: parse_opt_u64(r.tcp_ack, 0, "tcp_ack")?,
+        tcp_flags: if r.tcp_flags.is_empty() { "syn" } else { r.tcp_flags },
+        tcp_window: parse_opt_u64(r.tcp_window, 65535, "tcp_window")?,
+        tcp_payload: r.tcp_payload,
+        udp_sport: parse_opt_u64(r.udp_sport, 0, "udp_sport")?,
+        udp_dport: parse_opt_u64(r.udp_dport, 53, "udp_dport")?,
+        udp_payload: r.udp_payload,
+        icmp_type: parse_opt_u64(r.icmp_type, 8, "icmp_type")?,
+        icmp_code: parse_opt_u64(r.icmp_code, 0, "icmp_code")?,
+        icmp_id: parse_opt_u64(r.icmp_id, 0, "icmp_id")?,
+        icmp_seq: parse_opt_u64(r.icmp_seq, 0, "icmp_seq")?,
+        icmp_payload: r.icmp_payload,
+        ospf_type: if r.ospf_type.is_empty() { "hello" } else { r.ospf_type },
+        ospf_rid: r.ospf_rid,
+        ospf_aid: if r.ospf_aid.is_empty() { "0.0.0.0" } else { r.ospf_aid },
+        ospf_net: if r.ospf_net.is_empty() { "0.0.0.0" } else { r.ospf_net },
+        ospf_hello_int: parse_opt_u64(r.ospf_hello_int, 10, "ospf_hello_int")?,
+        ospf_dr_pri: parse_opt_u64(r.ospf_dr_pri, 1, "ospf_dr_pri")?,
+        ospf_dead_int: parse_opt_u64(r.ospf_dead_int, 40, "ospf_dead_int")?,
+        ospf_dr: if r.ospf_dr.is_empty() { "0.0.0.0" } else { r.ospf_dr },
+        ospf_fdr: if r.ospf_fdr.is_empty() { "0.0.0.0" } else { r.ospf_fdr },
+        ospf_neighbors: r.ospf_neighbors,
+        ospf_lsa: r.ospf_lsa,
+        arp_op: if r.arp_op.is_empty() { "request" } else { r.arp_op },
+        arp_src: r.arp_src,
+        arp_dst: r.arp_dst,
+        arp_src_mac: r.arp_src_mac,
+        arp_dst_mac: if r.arp_dst_mac.is_empty() { "00:00:00:00:00:00" } else { r.arp_dst_mac },
+    }
+
+    ResolvedPacket { spec, pause_ms: r.pause_ms, repeat }
+}
+
+// ── JSON parsing via std.json.Cursor ───────────────────────────────
+
+priv fn cursor_to_scalar_str(c: std.json.Cursor) -> str fails { ReplayError } {
+    let kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => fail ReplayError { message: "malformed JSON value" }
+    }
+    match kind {
+        .Str => try { c.as_str()? } catch { std.json.Bad { .. } => fail ReplayError { message: "invalid JSON string" } },
+        .Number => {
+            let raw = try { c.raw()? } catch { std.json.Bad { .. } => fail ReplayError { message: "invalid JSON number" } }
+            try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => fail ReplayError { message: "non-UTF8 JSON number" } }
+        },
+        .Bool => {
+            let b = try { c.as_bool()? } catch { std.json.Bad { .. } => fail ReplayError { message: "invalid JSON bool" } }
+            if b { "true" } else { "false" }
+        },
+        .Null => "",
+        _ => fail ReplayError { message: "expected scalar JSON value" },
+    }
+}
+
+priv fn parse_json_duration_ms(c: std.json.Cursor) -> u64 fails { ReplayError } {
+    let kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => fail ReplayError { message: "malformed duration JSON value" }
+    }
+    match kind {
+        .Str => {
+            let s = try { c.as_str()? } catch { std.json.Bad { .. } => fail ReplayError { message: "invalid duration string" } }
+            try {
+                pfuzz.packet.parse_duration_ms(s)?
+            } catch {
+                pfuzz.packet.ParseError { message } => fail ReplayError { message }
+            }
+        },
+        .Number => {
+            // Raw nanoseconds (matches Go time.Duration JSON integer form)
+            let ns = try { c.as_u64()? } catch { std.json.Bad { .. } => fail ReplayError { message: "invalid duration integer" } }
+            ns / 1000000
+        },
+        .Null => 0,
+        _ => fail ReplayError { message: "duration must be string or integer" },
+    }
+}
+
+priv fn parse_raw_packet(obj: std.json.Cursor) -> RawPacket fails { ReplayError } {
+    let pkt = RawPacket {}
+    let cur = obj
+    while true {
+        let next = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail ReplayError { message: "malformed packet object" }
+        }
+        let .Some(f) = next else { break }
+        let key = try { std.text.from_utf8_slice(f.key_raw)? } catch { std.Malformed { .. } => continue }
+        match key {
+            "type" => { pkt.kind = cursor_to_scalar_str(f.value)? },
+            "pause" => { pkt.pause_ms = parse_json_duration_ms(f.value)? },
+            "repeat" => { pkt.repeat = cursor_to_scalar_str(f.value)? },
+            "dst_mac" => { pkt.dst_mac = cursor_to_scalar_str(f.value)? },
+            "src_mac" => { pkt.src_mac = cursor_to_scalar_str(f.value)? },
+            "eth_type" => { pkt.eth_type = cursor_to_scalar_str(f.value)? },
+            "ip_src" => { pkt.ip_src = cursor_to_scalar_str(f.value)? },
+            "ip_dst" => { pkt.ip_dst = cursor_to_scalar_str(f.value)? },
+            "ip_ttl" => { pkt.ip_ttl = cursor_to_scalar_str(f.value)? },
+            "ip_id" => { pkt.ip_id = cursor_to_scalar_str(f.value)? },
+            "ip_dscp" => { pkt.ip_dscp = cursor_to_scalar_str(f.value)? },
+            "ip_df" => { pkt.ip_df = cursor_to_scalar_str(f.value)? },
+            "tcp_sport" => { pkt.tcp_sport = cursor_to_scalar_str(f.value)? },
+            "tcp_dport" => { pkt.tcp_dport = cursor_to_scalar_str(f.value)? },
+            "tcp_seq" => { pkt.tcp_seq = cursor_to_scalar_str(f.value)? },
+            "tcp_ack" => { pkt.tcp_ack = cursor_to_scalar_str(f.value)? },
+            "tcp_flags" => { pkt.tcp_flags = cursor_to_scalar_str(f.value)? },
+            "tcp_window" => { pkt.tcp_window = cursor_to_scalar_str(f.value)? },
+            "tcp_payload" => { pkt.tcp_payload = cursor_to_scalar_str(f.value)? },
+            "udp_sport" => { pkt.udp_sport = cursor_to_scalar_str(f.value)? },
+            "udp_dport" => { pkt.udp_dport = cursor_to_scalar_str(f.value)? },
+            "udp_payload" => { pkt.udp_payload = cursor_to_scalar_str(f.value)? },
+            "icmp_type" => { pkt.icmp_type = cursor_to_scalar_str(f.value)? },
+            "icmp_code" => { pkt.icmp_code = cursor_to_scalar_str(f.value)? },
+            "icmp_id" => { pkt.icmp_id = cursor_to_scalar_str(f.value)? },
+            "icmp_seq" => { pkt.icmp_seq = cursor_to_scalar_str(f.value)? },
+            "icmp_payload" => { pkt.icmp_payload = cursor_to_scalar_str(f.value)? },
+            "ospf_type" => { pkt.ospf_type = cursor_to_scalar_str(f.value)? },
+            "ospf_rid" => { pkt.ospf_rid = cursor_to_scalar_str(f.value)? },
+            "ospf_aid" => { pkt.ospf_aid = cursor_to_scalar_str(f.value)? },
+            "ospf_net" => { pkt.ospf_net = cursor_to_scalar_str(f.value)? },
+            "ospf_hello_int" => { pkt.ospf_hello_int = cursor_to_scalar_str(f.value)? },
+            "ospf_dr_pri" => { pkt.ospf_dr_pri = cursor_to_scalar_str(f.value)? },
+            "ospf_dead_int" => { pkt.ospf_dead_int = cursor_to_scalar_str(f.value)? },
+            "ospf_dr" => { pkt.ospf_dr = cursor_to_scalar_str(f.value)? },
+            "ospf_fdr" => { pkt.ospf_fdr = cursor_to_scalar_str(f.value)? },
+            "ospf_neighbors" => { pkt.ospf_neighbors = cursor_to_scalar_str(f.value)? },
+            "ospf_lsa" => { pkt.ospf_lsa = cursor_to_scalar_str(f.value)? },
+            "arp_op" => { pkt.arp_op = cursor_to_scalar_str(f.value)? },
+            "arp_src" => { pkt.arp_src = cursor_to_scalar_str(f.value)? },
+            "arp_dst" => { pkt.arp_dst = cursor_to_scalar_str(f.value)? },
+            "arp_src_mac" => { pkt.arp_src_mac = cursor_to_scalar_str(f.value)? },
+            "arp_dst_mac" => { pkt.arp_dst_mac = cursor_to_scalar_str(f.value)? },
+            _ => {},
+        }
+    }
+    pkt
+}
+
+// Parse JSON bytes and apply CLI var overrides BEFORE template/range expansion.
+pub fn load_from_str(json_text: str, cli_vars: Map<str, str>, cli_dry_run: bool) -> Config needs { std.sys.Env } fails { ReplayError } {
+    let raw_bytes = std.bytes.of_str(json_text)
+    let root = std.json.Cursor.new(raw_bytes)
+    let root_kind = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => fail ReplayError { message: "invalid JSON in replay config" }
+    }
+    if root_kind != .Object {
+        fail ReplayError { message: "replay config root must be a JSON object" }
+    }
+
+    let iface = ""
+    let pause_ms: u64 = 0
+    let dry_run = false
+    let vars: Map<str, str> = Map.new()
+    let raw_packets: Vec<RawPacket> = []
+
+    let cur = root
+    while true {
+        let next = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail ReplayError { message: "malformed replay config JSON" }
+        }
+        let .Some(f) = next else { break }
+        let key = try { std.text.from_utf8_slice(f.key_raw)? } catch { std.Malformed { .. } => continue }
+        match key {
+            "interface" => { iface = cursor_to_scalar_str(f.value)? },
+            "pause" => { pause_ms = parse_json_duration_ms(f.value)? },
+            "dry_run" => {
+                dry_run = try { f.value.as_bool()? } catch { std.json.Bad { .. } => fail ReplayError { message: "dry_run must be boolean" } }
+            },
+            "vars" => {
+                let vcur = f.value
+                while true {
+                    let vn = try { vcur.next_field()? } catch { std.json.Bad { .. } => fail ReplayError { message: "malformed vars object" } }
+                    let .Some(vf) = vn else { break }
+                    let vk = try { std.text.from_utf8_slice(vf.key_raw)? } catch { std.Malformed { .. } => continue }
+                    let vv = cursor_to_scalar_str(vf.value)?
+                    vars.insert(move vk, move vv)
+                }
+            },
+            "packets" => {
+                let pcur = f.value
+                while true {
+                    let pn = try { pcur.next_elem()? } catch { std.json.Bad { .. } => fail ReplayError { message: "malformed packets array" } }
+                    let .Some(pe) = pn else { break }
+                    raw_packets.push(parse_raw_packet(pe)?)
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if raw_packets.is_empty() {
+        fail ReplayError { message: "no packets in replay config" }
+    }
+
+    // Merge CLI --vars BEFORE template expansion (CLI takes precedence).
+    cli_vars.for_each { k, v =>
+        vars.insert(k.clone(), v.clone())
+    }
+    if cli_dry_run {
+        dry_run = true
+    }
+
+    let resolved: Vec<ResolvedPacket> = []
+    for rp in move raw_packets {
+        let expanded = expand_raw_packet(rp, vars)
+        for ep in move expanded {
+            resolved.push(resolve_raw_packet(move ep)?)
+        }
+    }
+
+    Config {
+        interface: iface,
+        pause_ms,
+        dry_run,
+        vars,
+        packets: resolved,
+    }
+}
+
+pub fn load_file(path: str, cli_vars: Map<str, str>, cli_dry_run: bool) -> Config needs { std.sys.Fs, std.sys.Env } fails { ReplayError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ReplayError { message: "failed to read replay file: $path" },
+        std.Malformed { .. } => fail ReplayError { message: "replay file is not valid UTF-8: $path" },
+    }
+    load_from_str(text, cli_vars, cli_dry_run)?
+}
+
+// ── Session runner ─────────────────────────────────────────────────
+
+pub fn run_session(
+    cfg: Config,
+    default_iface: str,
+    default_mac: pfuzz.packet.MacAddr,
+    default_ip: pfuzz.packet.Ipv4Addr,
+) -> u64 needs { pfuzz.socket.RawSock, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { ReplayError } {
+    let total: u64 = 0
+    for pkt in cfg.packets {
+        if pkt.repeat > 0 {
+            total += pkt.repeat.to_u64()
+        }
+    }
+
+    let sent_count: u64 = 0
+    for pkt in cfg.packets {
+        let rep: i64 = 0
+        while pkt.repeat < 0 || rep < pkt.repeat {
+            sent_count += 1
+            let frame = try {
+                pfuzz.packet.build_frame(pkt.spec, default_mac, default_ip)?
+            } catch {
+                pfuzz.packet.ParseError { message } => fail ReplayError { message: "packet $sent_count (${pkt.spec.kind}): $message" }
+            }
+
+            let header = if pkt.repeat < 0 {
+                "[$sent_count] ${pkt.spec.kind} - ${frame.len()} bytes (repeat inf)\n"
+            } else if pkt.repeat > 1 {
+                "[$sent_count/$total] ${pkt.spec.kind} - ${frame.len()} bytes (repeat ${rep + 1}/${pkt.repeat})\n"
+            } else {
+                "[$sent_count/$total] ${pkt.spec.kind} - ${frame.len()} bytes\n"
+            }
+            let dump = pfuzz.packet.hex_dump(frame)
+            try {
+                std.sys.Stdio.write_out(std.bytes.of_str(header))?
+                std.sys.Stdio.write_out(std.bytes.of_str(dump))?
+            } catch {
+                std.sys.IoError { .. } => fail ReplayError { message: "failed writing replay output to stdout" }
+            }
+
+            if !cfg.dry_run {
+                let kind = pfuzz.packet.ascii_lower(pkt.spec.kind)
+                if kind == "arp" || kind == "ethernet" {
+                    try {
+                        pfuzz.socket.send_ethernet(default_iface, frame)?
+                    } catch {
+                        pfuzz.socket.SocketError { kind, code, message } => {
+                            let err = pfuzz.socket.SocketError { kind, code, message }
+                            fail ReplayError { message: err.describe() }
+                        }
+                    }
+                } else {
+                    let dst = try {
+                        pfuzz.packet.parse_ipv4(pkt.spec.ip_dst)?
+                    } catch {
+                        pfuzz.packet.ParseError { message } => fail ReplayError { message }
+                    }
+                    try {
+                        pfuzz.socket.send_ipv4(default_iface, frame, dst)?
+                    } catch {
+                        pfuzz.socket.SocketError { kind, code, message } => {
+                            let err = pfuzz.socket.SocketError { kind, code, message }
+                            fail ReplayError { message: err.describe() }
+                        }
+                    }
+                }
+
+                let wait_ms = if pkt.pause_ms > 0 { pkt.pause_ms } else { cfg.pause_ms }
+                if wait_ms > 0 {
+                    std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+                }
+            }
+
+            // In dry-run mode, do not loop infinitely on repeat < 0.
+            if cfg.dry_run && pkt.repeat < 0 {
+                break
+            }
+            rep += 1
+        }
+    }
+
+    sent_count
+}

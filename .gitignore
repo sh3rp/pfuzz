@@ -1,32 +1,10 @@
-# Binaries
+# Blood store & build outputs
+.blood/
 bin/
-*.exe
-*.exe~
-*.dll
-*.so
-*.dylib
+pfuzz
 
-# Test binary
-*.test
-
-# Output of go workspaces
-go.work
-
-# vendor directory
-vendor/
-
-# dotenv environment variable files
-.env
-.env.local
-.env.*.local
-
-# IDE / editor
-.idea/
-.vscode/
+# Editor / OS
+.DS_Store
 *.swp
 *.swo
 *~
-
-# OS
-.DS_Store
-Thumbs.db
